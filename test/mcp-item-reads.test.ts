@@ -118,6 +118,7 @@ test("search_items refuses filter arguments that exceed the search token limit",
     { query: words(40), repo: "photocraft" },
     { query: words(39), repo: "photocraft", label: "bug" },
     { query: words(40), kind: "issue" },
+    { query: words(41), kind: "issue" },
   ]) {
     const result = await call("search_items", args);
     assert.equal(result.isError, true, result.text);
@@ -126,6 +127,8 @@ test("search_items refuses filter arguments that exceed the search token limit",
 
   const fits = await search({ query: `${words(38)} label:old label:other`, repo: "photocraft", label: "bug" });
   assert.match(fits.q, /repo:home-org\/photocraft label:bug$/);
+  // 41 terms, 40 after "kind" has replaced both types.
+  assert.match((await search({ query: `${words(39)} is:pr is:issue`, kind: "pr" })).q, /^is:pr( a){39}$/);
 });
 
 test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {

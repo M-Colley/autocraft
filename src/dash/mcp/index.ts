@@ -1858,10 +1858,7 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
     ["author", author],
   ];
   const hasFilters = since !== undefined || filters.some(([, value]) => value !== undefined);
-  const limitError = `Search reads at most ${MAX_TOKENS} words and qualifiers. Shorten "query" or use fewer filter arguments.`;
-  if (hasFilters && tokens(q, MAX_TOKENS + 1).length > MAX_TOKENS) throw new BadArgs(limitError);
-
-  // Preserve intermediate terms until every replacement has been applied and the final query can be checked.
+  // Keep every term while the arguments replace theirs, and check the length of the final query.
   for (const [key, value] of filters) {
     if (value !== undefined) q = withTerm(q, key, [value], QUERY_MAX);
   }
@@ -1873,7 +1870,9 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
     if (!hasSort) kept.push("sort:activity");
     q = kept.join(" ");
   }
-  if (hasFilters && tokens(q, MAX_TOKENS + 1).length > MAX_TOKENS) throw new BadArgs(limitError);
+  if (hasFilters && tokens(q, MAX_TOKENS + 1).length > MAX_TOKENS) {
+    throw new BadArgs(`Search reads at most ${MAX_TOKENS} words and qualifiers. Shorten "query" or use fewer filter arguments.`);
+  }
   spend(env);
   const user = await env.user(false);
   const req = reqOf(user, { query: { q, limit: String((a.limit as number | undefined) ?? 10), cursor: a.cursor as string | undefined } });
