@@ -1840,8 +1840,9 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const query = a.query as string | undefined, view = a.view as string | undefined, kind = a.kind as string | undefined, state = a.state as string | undefined;
   const step = a.step as string | undefined, label = a.label as string | undefined, author = a.author as string | undefined, since = a.since as string | undefined;
   if (query !== undefined && query.length > 200) throw new BadArgs(`"query" is longer than 200 characters`);
-  if (query !== undefined && tokens(query).some((token) => /^-?(?:[A-Za-z-]+:)?"[^"]*$/.test(token))) {
-    throw new BadArgs(`"query" has an unclosed double quote`);
+  // A quote opens at the start of a phrase, of a value, or of a later value after a comma. The parser reads the last one as plain text.
+  if (query !== undefined && tokens(query).some((token) => /^-?(?:[A-Za-z-]+:(?:[^"]*,)?)?"[^"]*$/.test(token))) {
+    throw new BadArgs(`"query" has an unclosed double quote; quote a list of values as a whole, as in label:"bug,good first issue"`);
   }
   if (view !== undefined && !SEARCH_VIEWS.includes(view)) throw new BadArgs(`"view" must be one of ${SEARCH_VIEWS.join(", ")}`);
   if (kind !== undefined && kind !== "issue" && kind !== "pr") throw new BadArgs(`"kind" must be issue or pr`);
