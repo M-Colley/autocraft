@@ -3,7 +3,7 @@ import { mayRunMock } from "./adminMock";
 import type { Api } from "../client";
 import type { Job, JobDetail, PipelineOverview, PipelineState, PipelineStep, StageLimit, User } from "../types";
 import { NOW, REPOS } from "./fixtures";
-import { pausedBreakers } from "./maintainMock";
+import { trainOnMock } from "./repoSwitchMock";
 import { mayFlipMock } from "./repoSwitchMock";
 import { heldAuthors, outside, releaseAuthor } from "./outsideMock";
 
@@ -40,8 +40,13 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
     params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "number", label: "Item", kind: "int", min: 1, max: 1000000000, required: true, help: "the item the task works" }, { name: "task", label: "Task", kind: "int", min: 1, max: 1000000000000, required: true, help: "the task's id" }, { name: "lane", label: "Lane", kind: "enum", options: ["approved"], default: "approved", help: "approved: one job per item, beside the repo's other items", required: false }],
   },
   {
-    name: "merge", title: "Run merge passes and CI reads", stage: 6, requires: "operator", unavailable: null,
-    description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",
+    name: "merge", title: "Run a merge pass", stage: 6, requires: "operator", unavailable: null,
+    description: "Runs one merge pass of one repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. Without a repo it takes the one that has been due longest. As it ends it queues the merge jobs that are due.",
+    params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: false, help: "the repo to pass; without one, the repo due longest" }],
+  },
+  {
+    name: "ci-read", title: "Read CI", stage: 6, requires: "operator", unavailable: null,
+    description: "Reads the checks and the mergeable state of the pull requests with a goal whose read is due, several repos per query. Writes nothing to GitHub. A job sends no further query at half its deadline and leaves the rest to the next one.",
     params: [],
   },
   {
@@ -211,7 +216,7 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       async resumeTrip(stage) {
         if (stage.startsWith("merge:")) {
           if (!mayFlipMock(me, stage.slice("merge:".length))) throw new Error("only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
-          pausedBreakers.delete(stage);
+          trainOnMock(stage.slice("merge:".length), me.login);
           changed();
           return wait(state(), 30);
         }

@@ -1,4 +1,4 @@
-// Mirror of every issue and PR of the tracked owners (storytold and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
+// Mirror of every issue and PR of the tracked owners (the home owner and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
 import { isCounted } from "./github/counted.ts";
 import { execFile, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -13,8 +13,9 @@ import { mentionNames, rememberSlug } from "./github/slugs.ts";
 import { appSlug } from "./github/identity.ts";
 import { envVar } from "./env.ts";
 import { markUnsent } from "./github/unsent.ts";
+import { longCommands } from "./github/exec.ts";
 import { AppReadError, ownerOfVariables, readEnv, resolveOwner } from "./github/read.ts";
-import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
+import { ghRepo, homeOwner, keyOf, knownOwner, ownerOf, shownRepo, UnknownOwnerError, writtenRepo, writtenRepoOf } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
@@ -56,7 +57,7 @@ query($login: String!, $after: String) {
     repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        name visibility defaultBranchRef { name }
+        name databaseId visibility defaultBranchRef { name }
         pullRequests(states: OPEN) { totalCount }
         issues(states: OPEN) { totalCount }
       }
@@ -75,7 +76,7 @@ export const PR_EXTRA = `isDraft mergedAt mergedBy { login } additions deletions
 const MIRRORED_OPINIONS = 20;
 export const PR_FULL = `maintainerCanModify mergeable reviewDecision
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt body url state commit { oid } comments { totalCount } } }
+  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt submittedAt body url state commit { oid } comments { totalCount } } }
   ${formalReviews(MIRRORED_OPINIONS)}`;
 
 export function itemsQuery(kind: Kind, detail: Detail): string {
@@ -112,6 +113,8 @@ export class Client {
   remaining: number | null = null;
   resetAt: Date | null = null;
   spent = 0;
+  /** When the client's latest wait for a rate limit ends or ended (epoch ms): a caller silent until then is not stuck. */
+  sleepingUntil = 0;
 
   /** The child's whole environment when set (the app lane's token); otherwise it is the read environment of the current identity. */
   private env: Record<string, string> | undefined;
@@ -127,17 +130,21 @@ export class Client {
    * could not be minted, a timeout, a query that is too heavy) are not rate limits.
    */
   private readonly waits: boolean;
+  /** How long one call may take before it is killed and fails as Transient("timeout"). */
+  private readonly timeoutMs: number;
 
-  constructor(reserve: number, env?: Record<string, string>, o: { waits?: boolean } = {}) {
+  constructor(reserve: number, env?: Record<string, string>, o: { waits?: boolean; timeoutMs?: number } = {}) {
     this.reserve = reserve;
     this.env = env;
     this.waits = o.waits ?? true;
+    this.timeoutMs = o.timeoutMs ?? 120_000;
   }
 
   async sleepUntilReset(why: string): Promise<void> {
     if (!this.waits) throw new Transient(why);
     const ms = this.resetAt ? Math.max(5_000, this.resetAt.getTime() - Date.now() + 5_000) : 60_000;
     console.log(`  ${why}: sleeping ${Math.round(ms / 1000)}s until rate limit reset`);
+    this.sleepingUntil = Math.max(this.sleepingUntil, Date.now() + ms);
     await sleep(ms);
     this.remaining = null;
   }
@@ -177,7 +184,7 @@ export class Client {
       const err: Buffer[] = [];
       let size = 0;
       const fail = (): void => { clearTimeout(timer); child.kill("SIGKILL"); reject(new Transient("timeout")); };
-      const timer = setTimeout(fail, 120_000);
+      const timer = setTimeout(fail, this.timeoutMs);
       child.stdout.on("data", (c: Buffer) => { size += c.length; if (size > (256 << 20)) fail(); else out.push(c); });
       child.stderr.on("data", (c: Buffer) => err.push(c));
       child.on("error", fail);
@@ -224,6 +231,7 @@ export class Client {
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {
       if (this.waits) {
         console.log("  secondary rate limit: sleeping 90s");
+        this.sleepingUntil = Math.max(this.sleepingUntil, Date.now() + 90_000);
         await sleep(90_000);
       }
       // A client that does not wait has no sleep to back off with: the write pacer pauses a key on this wording (SECONDARY_LIMIT).
@@ -249,7 +257,7 @@ export class Client {
     // repository owner, for newItemsQuery) present the answer is that null field, which callers handle.
     const missingOnly = (r.errors.length > 0 && r.errors.every((e: Node) => e.type === "NOT_FOUND") && (!!r.data?.repository || !!r.data?.repositoryOwner)) || refused !== null;
     if (r.failed && !missingOnly) {
-      if (/502|503|504|timeout|eof|connection|unexpected end of json/.test(r.text)) throw new Transient(r.stderr.trim().slice(0, 200));
+      if (/502|503|504|timeout|eof|connection|error connecting|unexpected end of json/.test(r.text)) throw new Transient(r.stderr.trim().slice(0, 200));
       throw new GithubError(`gh failed: ${r.stderr.trim().slice(0, 500)}`, httpStatusOf(r.stderr), null);
     }
     const rl = r.data.rateLimit; // absent in mutation responses
@@ -275,7 +283,7 @@ async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: st
   for (;;) {
     let data: Node;
     try {
-      data = await client.query(query, { owner: ownerOf(name), name, first: size, after: cursor, states });
+      data = await client.query(query, { ...ghRepo(name), first: size, after: cursor, states });
     } catch (e) {
       if (!(e instanceof Transient)) throw e;
       if (size > MIN_PAGE) {
@@ -371,7 +379,8 @@ function commentRows(repo: string, kind: Kind, n: Node, own: string[]): CommentI
   if (kind === "pr") {
     for (const c of (n.reviews?.nodes ?? []).filter(Boolean)) {
       // A review without a body still counts: its inline threads are the discussion, and it makes earlier reviews stale.
-      rows.push({ repo, number: n.number, id: c.id, kind: "review", author: login(c.author), created_at: c.createdAt, body: c.body, review_state: c.state, commit_oid: c.commit?.oid ?? null, counted: counted(c), author_association: c.authorAssociation ?? null, mentions_pipeline: mentions(c.body, own), url: c.url ?? null });
+      // Its time is when it was submitted: a review's createdAt is when its author started the draft.
+      rows.push({ repo, number: n.number, id: c.id, kind: "review", author: login(c.author), created_at: c.submittedAt ?? c.createdAt, body: c.body, review_state: c.state, commit_oid: c.commit?.oid ?? null, counted: counted(c), author_association: c.authorAssociation ?? null, mentions_pipeline: mentions(c.body, own), url: c.url ?? null });
     }
   }
   return rows;
@@ -393,8 +402,9 @@ async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes
 type WriteOpts = {
   force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier;
   /**
-   * The item core applies the write's events after the call returns, and the next such write on the handle waits for that first,
-   * so a sync reads its next page while the core works through the last one, and is never more than one page ahead of it.
+   * The item core applies the write's events after the call returns, and the next such write on the handle waits for that first
+   * (at most APPLY_WAIT_MS), so a sync reads its next page while the core works through the last one, and is ahead of it only when
+   * the core is held up.
    */
   background?: boolean;
 };
@@ -407,12 +417,49 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
   return section("mirror", () => writeNodesNow(...args));
 }
 
-/** Per handle: the application of the background writes' events so far, which the next one waits for (WriteOpts.background). */
-const applying = new WeakMap<Db, Promise<void>>();
+/**
+ * Longest a background write is waited for once it committed. A page takes the core a few seconds; one whose steps read git from the
+ * shared clones can take as long as those commands may (many minutes on a slow volume), and every sync lane waits here. Going on is
+ * safe: the events are stored, each is applied once, and an item's events are applied in the order of its pages (src/item/events.ts
+ * applyInOrder).
+ */
+export const APPLY_WAIT_MS = 20_000;
 
-/** Resolves once the item core has applied the events of every background write made so far on this handle. */
-export async function backgroundWritesApplied(db: Db): Promise<void> {
-  await applying.get(db);
+/** A committed background write whose events the item core still applies; `late` once it was waited for in vain. */
+type Applying = { what: string; since: number; done: Promise<void>; late: boolean };
+/** Per handle: the background writes still being applied (WriteOpts.background). */
+const applying = new WeakMap<Db, Set<Applying>>();
+
+/** The background writes of the handle that are past APPLY_WAIT_MS, for a report of what work waits on. */
+export const lateApplying = (db: Db): string[] => [...applying.get(db) ?? []].filter((a) => a.late).map((a) => `${a.what} (${Math.round((Date.now() - a.since) / 1000)} s)`);
+
+/**
+ * Resolves once the item core has applied the events of every background write made so far on this handle, or `waitMs` after the
+ * commit of those it has not: each of these is logged once, with the commands under way, and not waited for again.
+ */
+export async function backgroundWritesApplied(db: Db, waitMs = APPLY_WAIT_MS): Promise<void> {
+  await Promise.all([...applying.get(db) ?? []].filter((a) => !a.late).map(async (a) => {
+    let timer: NodeJS.Timeout | undefined;
+    const over = new Promise<true>((r) => { timer = setTimeout(() => r(true), Math.max(0, a.since + waitMs - Date.now())); });
+    const late = await Promise.race([a.done.then(() => false), over]);
+    clearTimeout(timer);
+    if (!late || a.late) return;
+    a.late = true;
+    const commands = longCommands();
+    console.warn(`core: the events of ${a.what} are still being applied after ${Math.round((Date.now() - a.since) / 1000)} s; going on without them${commands.length ? ` (running: ${commands.slice(0, 5).join(", ")})` : ""}`);
+  }));
+}
+
+/** Notes a committed background write of `nodes` until `done`. */
+function noteApplying(db: Db, nodes: readonly NodeWrite[], done: Promise<void>): void {
+  const refs = nodes.map((w) => `${w.repo}#${w.n.number}`);
+  const a: Applying = { what: `${refs.length} item${refs.length === 1 ? "" : "s"} (${refs.slice(0, 3).join(" ")}${refs.length > 3 ? " …" : ""})`, since: Date.now(), done, late: false };
+  const all = applying.get(db) ?? new Set<Applying>();
+  applying.set(db, all.add(a));
+  void done.then(() => {
+    all.delete(a);
+    if (a.late) console.log(`core: the events of ${a.what} were applied after ${Math.round((Date.now() - a.since) / 1000)} s`);
+  });
 }
 
 /**
@@ -452,7 +499,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   const live = appSlug();
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
   const background = !!opts.background && !db.inTransaction("write");
-  if (background) await applying.get(db);
+  if (background) await backgroundWritesApplied(db);
   // With the names a comment addresses the pipeline by, the core's rows of these items, read before the write: read in it, every
   // item-core step on them would conflict with it. So a step that commits between this read and the write is not seen by the
   // events it hands over (whether the core holds an item, has it closed, or pushed a head itself: mirror-events.ts `changes`);
@@ -480,7 +527,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
       // Before the events are applied: a binding decides whether an author is allowed.
       if (saved.authors.size) db.afterCommit(() => bindAuthors(db, saved.authors));
       if (opts.inside) await opts.inside();
-      if (core) await emitSaved(db, keys, saved, core);
+      if (core) await emitSaved(db, keys, saved, core, { inOrder: background });
     } else if (opts.inside) await opts.inside();
     if (done) db.afterCommit(applied);
   };
@@ -488,8 +535,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   const o = { pipeline: true, ...(background ? { afterCommit: "background" as const } : {}) };
   if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write, o);
   else await db.write(write, o);
-  // With the ones stored since this write waited: background writers on a handle overlap (the reconcile and the webhook drain).
-  if (done) applying.set(db, Promise.all([applying.get(db), done]).then(() => undefined));
+  if (done) noteApplying(db, nodes, done);
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -515,10 +561,10 @@ async function listRepos(client: Querier, login: string): Promise<Node[]> {
   }
 }
 
-/** False for a node of a repo with the tracked name but another owner (names are unique across tracked repos). */
-const ownedBy = (n: Node, name: string): boolean => {
+/** The repo key of the node's repo, by its GitHub owner and current name (keyOf): null for another owner's repo of a tracked name, and for a node with no owner. */
+const nodeKey = (n: Node): string | null => {
   const login = n.repository?.owner?.login;
-  return !login || login.toLowerCase() === ownerOf(name).toLowerCase();
+  return login && n.repository?.name ? keyOf(login, n.repository.name) : null;
 };
 
 const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
@@ -841,8 +887,9 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     for (const n of nodes) {
       if (n?.updatedAt && n.updatedAt > (out.newest ?? "")) out.newest = n.updatedAt;
       // Untracked repos are dropped here, before anything else is done with the node.
-      if (!n?.repository || !trackedSet.has(n.repository.name) || !ownedBy(n, n.repository.name)) continue;
-      items.push({ repo: n.repository.name, kind: n.__typename === "PullRequest" ? "pr" : "issue", detail: n.state === "OPEN" ? "full" : "light", n });
+      const key = n?.repository ? nodeKey(n) : null;
+      if (key === null || !trackedSet.has(key)) continue;
+      items.push({ repo: key, kind: n.__typename === "PullRequest" ? "pr" : "issue", detail: n.state === "OPEN" ? "full" : "light", n });
     }
     // A page with nothing to store writes nothing: its mark goes with the next page's items, or to the caller.
     const settled = mark ?? out.mark;
@@ -1038,9 +1085,10 @@ export function fullLockPath(): string {
 // Wraps a client for work that gives way to other work: a full re-sync, which runs beside the incremental sync, and the bulk
 // passes of the periodic process (poll, catch-up, reconcile), which give way to its re-read lane (src/sync/lanes.ts). Before each
 // request it waits while `busy()` (an incremental sync is running, the re-read lane is behind) and, when fewer than `minRemaining`
-// rate-limit points are left, sleeps until the limit resets so the work it gives way to keeps a budget.
+// rate-limit points are left, sleeps until the limit resets so the work it gives way to keeps a budget. With `maxWaitMs` a request
+// goes out after waiting that long, however busy the other work is.
 export type LowPriorityOpts = {
-  busy: () => boolean | Promise<boolean>; minRemaining: number; pollMs?: number;
+  busy: () => boolean | Promise<boolean>; minRemaining: number; pollMs?: number; maxWaitMs?: number;
   wait?: (ms: number) => Promise<void>; pause?: () => Promise<void>;
 };
 /** A client that can wait for its rate limit to reset: a mirror Client, or a test's stand-in. */
@@ -1053,7 +1101,8 @@ export function lowPriority(inner: WaitingQuerier, o: LowPriorityOpts): Querier 
     get resetAt() { return inner.resetAt ?? null; },
     ...(inner.repoMovedTo && { repoMovedTo: (owner: string, name: string) => inner.repoMovedTo!(owner, name) }),
     async query(query: string, variables: object): Promise<Node> {
-      while (await o.busy()) await wait(o.pollMs ?? 2000);
+      const until = Date.now() + (o.maxWaitMs ?? Infinity);
+      while (await o.busy() && Date.now() < until) await wait(o.pollMs ?? 2000);
       if (inner.remaining !== null && inner.remaining < o.minRemaining) {
         await (o.pause ?? (() => inner.sleepUntilReset(`${inner.remaining} points left, full re-sync keeps ${o.minRemaining} for the minute sync`)))();
       }
@@ -1087,30 +1136,53 @@ export const REPO_QUERY = `
 query($owner: String!, $name: String!) {
   rateLimit { cost remaining resetAt }
   repository(owner: $owner, name: $name) {
-    name owner { login } visibility isArchived defaultBranchRef { name }
+    name databaseId owner { login } visibility isArchived defaultBranchRef { name }
     pullRequests(states: OPEN) { totalCount }
     issues(states: OPEN) { totalCount }
   }
 }`;
 
 /**
- * Writes the repo rows read from GitHub, plus `inside` in the same write, and returns the names written. Names are unique across
- * owners: a repo already known under another owner is not written. The writer also clears the not-found record of every repo it wrote.
+ * Writes the repo rows read from GitHub, plus `inside` in the same write, and returns the key each was written to (null: not
+ * written). A repo is matched to its row by its GitHub id first, so a rename or transfer updates the row it was read for (`key`);
+ * a new repo gets a row of its own, also when another owner's repo has its name (saveRepoList). The writer also clears the
+ * not-found record of every repo it wrote.
  */
-async function writeRepoRows(db: Db, repos: (Node & { owner: string })[], inside: () => Promise<void> = async () => {}): Promise<Set<string>> {
-  return new Set(await db.write(async () => {
+async function writeRepoRows(db: Db, repos: RepoNode[], inside: () => Promise<void> = async () => {}): Promise<(string | null)[]> {
+  return await db.write(async () => {
     await inside();
     return await saveRepoList(db, repos.map((r) => ({
-      name: r.name, owner: r.owner, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
+      key: r.key, name: r.name, owner: r.owner, github_id: typeof r.databaseId === "number" ? r.databaseId : null, visibility: r.visibility.toLowerCase(), default_branch: r.defaultBranchRef?.name ?? null, open_prs: r.pullRequests.totalCount, open_issues: r.issues.totalCount,
     })));
-  }));
+  });
 }
+
+/** A repo node GitHub answered with, its owner, and the key of the row it was read for by name (`key`), when it was. */
+type RepoNode = Node & { owner: string; key?: string };
+
+/**
+ * The repo node of a read by name of `key` under `owner`, or null when GitHub has no repo there for it. GitHub follows a rename or
+ * transfer: an answer under another owner counts only with the repo's id, which matches it to the row (saveRepoList).
+ */
+function readFor(key: string, owner: string, r: Node): RepoNode | null {
+  const login: unknown = r?.owner?.login;
+  if (!r || typeof login !== "string") return null;
+  if (login.toLowerCase() === owner.toLowerCase()) return { ...r, key, owner };
+  return typeof r.databaseId === "number" ? { ...r, key, owner: login } : null;
+}
+
+/** Whether GitHub answered a read of `owner/gh` with another owner or name: the repo was renamed or transferred. */
+const moved = (gh: string, r: RepoNode, owner: string): boolean => r.owner.toLowerCase() !== owner.toLowerCase() || String(r.name).toLowerCase() !== gh.toLowerCase();
+
+/** The message of a repo GitHub answered for that no row takes: the row read for it, or its name under its owner, is another repo's. */
+const notWritten = (r: RepoNode): GithubError => new GithubError(`${r.owner}/${r.name} is now another repo than the one AutoCraft knows under that name`, 0, "NOT_FOUND");
 
 // Lists the home org's repos. Repos of other owners are tracked one by one by name, never listed;
 // a failure reading one is logged and leaves the rest of the sync alone. Without `list` (tracked-only mode) nothing is listed: every
 // tracked repo is read by name like those, and an archived one of the home owner is left out as the listing leaves it out. There
 // the listing's failure is the reads' failure: a rate limit or an outage (three transient errors in a row) ends the run, and so
-// does a refresh where every read failed. `failed` takes each repo whose read failed here, with the kind of failure.
+// does a refresh where every read failed. `failed` takes each repo whose read failed here, with the kind of failure. A tracked repo
+// is read under its GitHub name; one GitHub moved updates its row by id. Returns the keys of the repos to sync.
 async function refreshRepoList(db: Db, client: Querier, tracked: string[], failing: Set<string>, o: { list: boolean; failed?: { name: string; kind: string }[] } = { list: true }): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
     failing.add(name);
@@ -1119,7 +1191,9 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   };
   const home = homeOwner();
   const isHome = (n: string): boolean => !!home && ownerOf(n).toLowerCase() === home.toLowerCase();
-  const repos: (Node & { owner: string })[] = [];
+  const stored = await loadRepos(db, { names: tracked, all: true });
+  const ghName = (key: string): string => stored.get(key)?.gh_name ?? key;
+  const repos: RepoNode[] = [];
   if (home && o.list) for (const r of await listRepos(client, home)) repos.push({ ...r, owner: home });
   const reads = tracked.filter((n) => !o.list || !isHome(n));
   let failedReads = 0;
@@ -1130,10 +1204,10 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   for (const name of reads) {
     const owner = ownerOf(name);
     try {
-      const r = (await client.query(REPO_QUERY, { owner, name })).repository;
+      const r = readFor(name, owner, (await client.query(REPO_QUERY, { owner, name: ghName(name) })).repository);
       transientRun = 0;
-      if (!r || r.owner?.login?.toLowerCase() !== owner.toLowerCase()) { brokenReads++; await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND")); }
-      else if (!(r.isArchived && isHome(name))) repos.push({ ...r, owner });
+      if (!r) { brokenReads++; await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND")); }
+      else if (!(r.isArchived && isHome(name))) repos.push(r);
     } catch (e) {
       await fail(name, e);
       if (BROKEN_KINDS.includes(classifyFailure(e))) brokenReads++;
@@ -1145,12 +1219,23 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
     }
   }
   if (!o.list && failedReads > 0 && failedReads === reads.length - brokenReads) throw lastError;
-  // A tracked repo of the home org missing from the listing is archived, or moved or deleted: only the last two are errors.
-  const listedNames = new Set(repos.map((r) => r.name as string));
-  for (const name of tracked.filter((n) => o.list && isHome(n) && !listedNames.has(n))) {
+  // A tracked repo of the home org missing from the listing is archived, or moved or deleted: only the last two are errors. A moved
+  // one is written to its row; an archived one is not synced.
+  const listedNames = new Set(repos.map((r) => String(r.name).toLowerCase()));
+  const listedIds = new Set(repos.flatMap((r) => (typeof r.databaseId === "number" ? [r.databaseId] : [])));
+  const listed = (n: string): boolean => {
+    const id = stored.get(n)?.github_id;
+    return listedNames.has(ghName(n).toLowerCase()) || (id != null && listedIds.has(id));
+  };
+  const archived = new Set<RepoNode>();
+  for (const name of tracked.filter((n) => o.list && isHome(n) && !listed(n))) {
     try {
-      const r = (await client.query(REPO_QUERY, { owner: home, name })).repository;
-      if (!r || r.owner?.login?.toLowerCase() !== home!.toLowerCase()) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
+      const r = readFor(name, home!, (await client.query(REPO_QUERY, { owner: home, name: ghName(name) })).repository);
+      if (!r) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
+      if (moved(ghName(name), r, home!)) {
+        repos.push(r);
+        if (r.isArchived) archived.add(r);
+      }
     } catch (e) {
       if (e instanceof GithubError && e.type === "NOT_FOUND") await fail(name, e);
       else console.warn(`  ${home!}/${name}: ${(e as Error).message}`);
@@ -1158,18 +1243,19 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   }
   // Only this full refresh moves repos_refreshed_at.
   const written = await writeRepoRows(db, repos, async () => { await saveSyncState(db, { repos_refreshed_at: iso(new Date()) }); });
-  for (const r of repos) {
-    if (!written.has(r.name)) await fail(r.name, new GithubError(`the name is known under another owner than ${r.owner}`, 0, "NOT_FOUND"));
+  for (const [i, r] of repos.entries()) {
+    if (written[i] === null) await fail(r.key ?? r.name, notWritten(r));
   }
   await reloadRepoOwners(db);
-  return [...new Set(repos.map((r: Node) => r.name as string))];
+  return [...new Set(repos.flatMap((r, i) => (archived.has(r) ? [] : [written[i] ?? r.key ?? (r.name as string)])))];
 }
 
 /**
  * The metadata of the repos a `--repo` run names, and nothing else: each is read by name, a tracked one under its configured owner
- * and any other under the home owner. Returns the names found, not archived and written; selectSyncRepos reports the rest. A tracked
- * repo GitHub does not find (or finds under another owner) is recorded as failing like in refreshRepoList, and a tracked repo
- * without a known owner is recorded as failing without a query; an archived repo or an untracked name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
+ * and GitHub name, and any other under the home owner. Returns the keys found, not archived and written; selectSyncRepos reports the
+ * rest. A tracked repo GitHub does not find (or finds under another owner without its id) is recorded as failing like in
+ * refreshRepoList, and a tracked repo without a known owner is recorded as failing without a query; an archived repo or an untracked
+ * name is not. Other GitHub errors end the run. repos_refreshed_at is left alone: this is not the full refresh.
  */
 async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracked: string[], failing: Set<string>): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
@@ -1177,7 +1263,8 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
     await failRepo(db, client, name, e);
   };
   const home = homeOwner();
-  const repos: (Node & { owner: string })[] = [];
+  const stored = await loadRepos(db, { names: [...new Set(only)], all: true });
+  const repos: RepoNode[] = [];
   for (const name of [...new Set(only)]) {
     const isTracked = tracked.includes(name);
     // `tracked` is the whole tracked set here: a tracked repo without a known owner is recorded as failing and left out, not read
@@ -1187,9 +1274,9 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
       if (isTracked) await fail(name, new UnknownOwnerError(name));
       continue;
     }
-    let r: Node;
+    let r: RepoNode | null;
     try {
-      r = (await client.query(REPO_QUERY, { owner, name })).repository;
+      r = readFor(name, owner, (await client.query(REPO_QUERY, { owner, name: (isTracked && stored.get(name)?.gh_name) || name })).repository);
     } catch (e) {
       // Any other error ends the run; a tracked repo's is recorded first, as refreshRepoList records it.
       if (!(e instanceof GithubError && e.type === "NOT_FOUND")) {
@@ -1199,19 +1286,20 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
       if (isTracked) await fail(name, e);
       continue;
     }
-    if (!r || r.owner?.login?.toLowerCase() !== owner.toLowerCase()) {
+    if (!r) {
       if (isTracked) await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND"));
       continue;
     }
-    if (r.isArchived) continue;
-    repos.push({ ...r, owner });
+    // An untracked name is a repo of the home owner under GitHub's name, not a row to move.
+    if (r.isArchived || (!isTracked && r.owner !== owner)) continue;
+    repos.push(isTracked ? r : { ...r, key: undefined });
   }
   const written = await writeRepoRows(db, repos);
-  for (const r of repos) {
-    if (!written.has(r.name)) await fail(r.name, new GithubError(`the name is known under another owner than ${r.owner}`, 0, "NOT_FOUND"));
+  for (const [i, r] of repos.entries()) {
+    if (written[i] === null) await fail(r.key ?? r.name, notWritten(r));
   }
   await reloadRepoOwners(db);
-  return repos.filter((r) => written.has(r.name)).map((r) => r.name as string);
+  return [...new Set(written.filter((k): k is string => k !== null))];
 }
 
 /** Repos the last per-repo pass skipped; the org high water waits for them. */
@@ -1369,7 +1457,7 @@ export async function writeItemNode(db: Db, repo: string, n: Node | null | undef
  * applies the changes after the call returns (WriteOpts.background).
  */
 export async function writeItemNodes<R extends { repo: string; n: Node | null | undefined; readAt: Date }>(db: Db, reads: readonly R[], o: { background?: boolean } = {}): Promise<R[]> {
-  const ok = reads.filter((r) => r.n && r.n.repository?.name === r.repo && ownedBy(r.n, r.repo));
+  const ok = reads.filter((r) => r.n && nodeKey(r.n) === r.repo);
   if (!ok.length) return [];
   await writeEach(db, ok.map((r) => ({ repo: r.repo, kind: r.n.__typename === "PullRequest" ? "pr" : "issue", detail: r.n.state === "OPEN" ? "full" : "light", n: r.n, readAt: iso(r.readAt) })), { force: true, background: o.background });
   return ok;
@@ -1406,8 +1494,8 @@ export async function reconcileRepo(db: Db, client: Querier, name: string, now: 
   await attempt(async () => {
     for (const r of stale) {
       const sentAt = iso(new Date());
-      const n: Node = (await client.query(ONE_QUERY, { owner: ownerOf(name), name, number: r.number })).repository?.issueOrPullRequest;
-      if (n && n.repository?.name === name && ownedBy(n, name)) {
+      const n: Node = (await client.query(ONE_QUERY, { ...ghRepo(name), number: r.number })).repository?.issueOrPullRequest;
+      if (n && nodeKey(n) === name) {
         read.push({ repo: name, kind: n.__typename === "PullRequest" ? "pr" : "issue", detail: n.state === "OPEN" ? "full" : "light", n, readAt: sentAt });
         updated++;
         if (read.length >= FULL_PAGE) await attempt(store);
@@ -1692,6 +1780,14 @@ async function sync(args: string[]): Promise<void> {
     // The periodic process runs the same passes in its lanes (src/sync/lanes.ts); this command is a run by hand.
     setDbRole("periodic");
     const db = await openDb();
+    try {
+      opts.only = opts.only.map(namedRepo);
+    } catch (e) {
+      // A --repo that names no repo ends the run with what to write instead; the lock is released below.
+      console.error((e as Error).message);
+      process.exitCode = 1;
+      return;
+    }
     // Its paths' minutes (poll pages, delivery checks), written once a minute and at the end of the run.
     paths = startPathFlush(db, "sync");
     const client = new Client(reserve);
@@ -1751,8 +1847,10 @@ export function pollRunState(mode: string | null): "stopped" | "finished" | null
 /**
  * A chore after the poll: its name in the log, and its work. `skipped`, when given, is what the run still waits for when the
  * chore is skipped for lack of time: a run of its work already in progress, whose writes the end of the run must not cut.
+ * `besideMs`: the chores lane waits only this long for it and then runs the other chores beside it (work that shares nothing with
+ * them and has time limits of its own).
  */
-export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Promise<void> };
+export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Promise<void>; besideMs?: number };
 
 /**
  * The chores of a sync run that is neither --full nor --repo, whether it polls or not, in the order they run. Building the
@@ -1798,11 +1896,18 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     { name: "main-ci", run: () => mainCi.run(), skipped: () => mainCi.idle() },
     // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
     chore("releases", async () => Number(await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)))),
+    // Sessions and agent workspaces GitHub's answers no longer back (src/access.ts sweepUnconfirmed).
+    chore("access: unconfirmed", async () => {
+      const n = await (await import("./access.ts")).sweepUnconfirmed(db);
+      if (n) console.log(`access: ended sessions or workspaces of ${n} login${n === 1 ? "" : "s"} GitHub no longer backs`);
+      return n;
+    }),
     // GitHub App installations on accounts that are not allowed owners.
     chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
-    // The cached clones' compaction: git's automatic gc is off for them (src/github/compact.ts). Last, as it may run for minutes;
-    // only in the periodic process, whose repack is not left running by a run that ends.
-    ...(o.compact ? [chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db }))] : []),
+    // The compaction of the cached clones on this disk: git's automatic gc is off for them (src/github/compact.ts). Last, as it may
+    // run for minutes; of the sync's runs only in the periodic process, whose repack is not left running by a run that ends. The
+    // other chores go on beside a long one.
+    ...(o.compact ? [{ ...chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db })), besideMs: 60_000 }] : []),
   ];
 }
 
@@ -1920,18 +2025,24 @@ async function chore(name: string, fn: () => Promise<void>, stuck: string[], whe
   }
 }
 
+/**
+ * The repo a `--repo` argument names: `owner/name` or a bare name of the home owner's (writtenRepoOf, whose error says what to write
+ * instead), or a bare name no repo row has, which the run reads under the home owner.
+ */
+const namedRepo = (s: string): string => s.includes("/") ? writtenRepoOf(s) : writtenRepo(null, s) ?? (knownOwner(s) === null ? s : writtenRepoOf(s));
+
 async function syncStatus(): Promise<void> {
   const db = await openDb();
   const [repos, tracked, counts] = await db.together(() => Promise.all([loadRepos(db, { all: true }), loadTrackedRepos(db), countItemsByRepo(db)]));
   const rows = [...repos.values()].map((r) => ({ name: r.name, open_prs: r.open_prs, open_issues: r.open_issues, synced_at: r.synced_at, tracked: tracked.has(r.name), n: counts.get(r.name) ?? 0 }));
   console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
   for (const r of rows) {
-    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${String(r.open_prs).padStart(8)} ${String(r.open_issues).padStart(8)} ${String(r.n).padStart(8)}  ${r.synced_at ?? "-"}`);
+    console.log(`${shownRepo(r.name).padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${String(r.open_prs).padStart(8)} ${String(r.open_issues).padStart(8)} ${String(r.n).padStart(8)}  ${r.synced_at ?? "-"}`);
   }
 }
 
 export const commands = {
-  sync: { summary: "mirror issues and PRs of the tracked owners: [--repo NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart] (default: org-wide search for changes when a poll is due, a backstop to the GitHub App webhooks; --poll polls now; --full runs beside it and resumes after the last finished repo)", run: sync },
+  sync: { summary: "mirror issues and PRs of the tracked owners: [--repo [OWNER/]NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart] (default: org-wide search for changes when a poll is due, a backstop to the GitHub App webhooks; --poll polls now; --full runs beside it and resumes after the last finished repo)", run: sync },
   "sync-status": { summary: "per repo: open PRs, open issues, mirrored rows, synced_at", run: syncStatus },
 };
 

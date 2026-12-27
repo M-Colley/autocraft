@@ -66,6 +66,7 @@ The image sets every path (`/data/...`, `/config/...`). A deployment sets only t
 | `AUTOCRAFT_HEALTH_LISTEN` | no | off | `host:port` of a runner listener that serves only `/healthz` and `/readyz`. |
 | `AUTOCRAFT_NO_SANDBOX` | no | off | `1` says this process never runs a local sandboxed Claude call. Model calls run on Task Runners, which get the checkout as a mount and sandbox the call themselves, so they keep their tools whatever this is set to. |
 | `AUTOCRAFT_REVIEW_BOTS` | no | `coderabbitai,dependabot,renovate` | Logins of review bots whose comments never make a review stale. Set it alike for dashboard, runner and periodic. |
+| `AUTOCRAFT_GITHUB_READ_ONLY` | no | off | `1`: a read-only evaluation: the App registration asks only for read permissions and every GitHub write is refused, except the App's own administration: an app-manager role grant, removing an installation of an owner that is not allowed, and webhook redeliveries (operations.md, Run a read-only evaluation). Set it alike for dashboard, runner, job workers and periodic. |
 | `AUTOCRAFT_GITHUB_APP_NAME` | no | `AutoCraft` | Name suggested on the GitHub App registration form. |
 | `AUTOCRAFT_IMAGE_TOKEN_FILE` | no | `gh auth token` | File holding the token the dashboard's image proxy uses for GitHub images. |
 | `AUTOCRAFT_DISCORD_TOKEN_FILE` | no | off | File holding a Discord bot token (mode 600). Setting it on the runner turns on Discord mention counting; it needs the key file too. |
@@ -111,7 +112,7 @@ Both endpoints need no sign-in and return no data. `deploy/k8s/autocraft.yaml` p
 {"status":"fail","checks":[{"id":"runner","state":"ok"},{"id":"workers","state":"fail"},{"id":"sync-repos","state":"warn"}]}
 ```
 
-It lists check ids and states; build workers and repos are one entry each. A request with an operator's or maintainer's session also gets the time a check turned bad (`since`), counts (`count` bad of `of`) and the answer's time (`at`). It carries no repo, environment or account names and no error text. The answer is cached for 5 seconds. Point an external monitor at it and alert on a non-200 answer or on a `warn` that persists. The checks are described in `docs/operations.md` (Health checks).
+It lists check ids and states; build workers and repos are one entry each. A request with an operator's or maintainer's session also gets the time a check turned bad (`since`), counts (`count` bad of `of`) and the answer's time (`at`). It carries no repo, environment or account names and no error text. The answer is cached for 5 seconds. `job-trips` fails while a job type goes over its limit of database round trips, a fault of the code and not an outage. Point an external monitor at it and alert on a non-200 answer or on a `warn` that persists. The checks are described in `docs/operations.md` (Health checks).
 
 ## Runner security settings (bubblewrap)
 

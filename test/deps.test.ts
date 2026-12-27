@@ -98,6 +98,7 @@ test("a PR that pins a commit or branch of an open upstream PR, or says it depen
   const UP = "b".repeat(40), OLD = "c".repeat(40);
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
     INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '2026-11-30T00:00:00Z');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
       ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'use-lib', 'acme/app', 'Bumps the lib.'),
@@ -151,6 +152,7 @@ test("a pin's link moves off a closed PR to one holding the same commit, ignore 
   const PIN = "b".repeat(40), H = "a".repeat(40);
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1), ('tool', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main'), ('tool', 'acme', 'public', 'main');
+    INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
     INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', 't');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
       ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('app', 7, 'pr', 'OPEN', '${H}', 'idle', 'acme/app', ''), ('tool', 3, 'pr', 'OPEN', '${H}', 'first-pin', 'acme/tool', ''),
@@ -410,6 +412,7 @@ test("a cycle through the manifest link of a head that only inherits its pins is
   const H = "a".repeat(40), UP = "b".repeat(40), at = "2026-12-01T10:00:00.000Z";
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
     INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${at}'), ('lib', 'app', 'm2', '[]', '${at}');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
       ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''),
@@ -797,14 +800,19 @@ test("a long run of spaces on a Depends on line is read in linear time, and trai
   const gap = " ".repeat(60_000);
   const bodies = [`Depends on${gap}x`, `## Depends on${gap}x`, `## Depends on:${gap}#${gap}x`, `## Depends on\n#1${gap}x`];
   // holdRefs is synchronous, so a timer cannot interrupt a slow one: read the bodies in a child process that the time limit can kill.
+  // The child counts the CPU time of the reading alone, so neither its start nor a loaded machine counts.
   // The old regexes needed tens of seconds on these bodies; linear ones need milliseconds.
   const script = `import { holdRefs } from ${JSON.stringify(new URL("../src/deps/text.ts", import.meta.url).href)};
     const bodies = JSON.parse((await import("node:fs")).readFileSync(0, "utf8"));
-    process.stdout.write(JSON.stringify(bodies.map((b) => holdRefs(b, { repo: "app", number: 9 }, ["app"]).length)));`;
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", input: JSON.stringify(bodies), timeout: 10_000 });
+    const from = process.cpuUsage();
+    const found = bodies.map((b) => holdRefs(b, { repo: "app", number: 9 }, ["app"]).length);
+    process.stdout.write(JSON.stringify({ found, cpuMs: process.cpuUsage(from).user / 1000 }));`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", input: JSON.stringify(bodies), timeout: 120_000 });
   assert.equal(child.error, undefined, `reading the bodies did not finish within the time limit: ${child.error?.message}`);
   assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(JSON.parse(child.stdout), bodies.map(() => 0), "none of the lines is a dependency");
+  const { found, cpuMs } = JSON.parse(child.stdout) as { found: number[]; cpuMs: number };
+  assert.ok(cpuMs < 5_000, `read in ${cpuMs} ms`);
+  assert.deepEqual(found, bodies.map(() => 0), "none of the lines is a dependency");
   assert.deepEqual(numbers("Depends on #3 \nBlocked by: #5. \t"), ["app#3", "app#5"]);
   assert.deepEqual(numbers("## Depends on: ## \n- #6 \n##  \n- #7"), ["app#6"], "a heading with trailing spaces opens the section, a bare one ends it");
 });

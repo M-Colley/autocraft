@@ -45,6 +45,26 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   }]));
 }
 
+/**
+ * What follow-up `callId` of call `parentId` takes its own share of its harness session's totals from (src/remote/calls.ts
+ * ownUsage): the parent's session and stored usage, the tokens and cost the follow-up's earlier attempts counted on their runs (all
+ * but `runId`, the attempt now ending), and the harness of the follow-up's lease. Null when the parent is gone. 1 statement.
+ */
+export async function loadSessionBase(db: Db, parentId: number, callId: number, runId: number | null): Promise<{ sessionId: string | null; usage: string | null; harness: string | null; earlier: { input: number; output: number; cacheRead: number; cacheWrite: number }; earlierCost: number } | null> {
+  const q = queryDb(db);
+  const sum = (eb: any, col: string) => eb.selectFrom("main.agent_runs as a").select((e: any) => e.fn.coalesce(e.fn.sum(`a.${col}`), e.lit(0)).as("s"))
+    .where("a.call_id", "=", callId).$if(runId !== null, (b: any) => b.where("a.id", "!=", runId));
+  const r = await q.get(q.k.selectFrom("main.remote_calls as p").select((eb) => ["p.session_id", "p.usage",
+    eb.selectFrom("main.remote_calls as c").select("c.harness").where("c.id", "=", callId).as("harness"),
+    sum(eb, "input_tokens").as("input"), sum(eb, "output_tokens").as("output"), sum(eb, "cache_read_tokens").as("cache_read"), sum(eb, "cache_write_tokens").as("cache_write"), sum(eb, "cost_usd").as("cost")]).where("p.id", "=", parentId), { label: "runners.loadSessionBase" });
+  if (!r) return null;
+  const n = (v: unknown): number => Number(v ?? 0) || 0;
+  return {
+    sessionId: r.session_id, usage: r.usage, harness: (r.harness as string | null) ?? null,
+    earlier: { input: n(r.input), output: n(r.output), cacheRead: n(r.cache_read), cacheWrite: n(r.cache_write) }, earlierCost: n(r.cost),
+  };
+}
+
 /** The prompt version and system prompt a call was queued with, or null; `alone` because the bundle holds the whole stdin. */
 export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersion: string; system: string | null } | null> {
   const q = queryDb(db);
@@ -114,7 +134,8 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   const [rows, stamp, lost, gone, parentLive] = await db.together(async () => await Promise.all([
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
-      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token"])
+      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token", "ended_at",
+      eb.case().when("state", "=", "done").then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
@@ -138,7 +159,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   for (const id of ids) out.set(id, { call: null, liveness, lost: false, gone: false, parentLive: false, parentSlotBusy: false, queued: null });
   for (const r of rows) {
     const id = Number(r.id);
-    const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop };
+    const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop, reportedModel: r.reported_model ?? null, endedAt: r.ended_at === null ? null : Number(r.ended_at) };
     const queued: QueuedWait | null = r.state !== "queued" ? null : {
       parentId: r.parent_id === null ? null : Number(r.parent_id), queuedMs: Number(r.queued_ms), queuedSince: r.queued_since === null ? null : Number(r.queued_since), since: Number(r.since),
       promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at), refusedToken: r.refused_token === null ? null : Number(r.refused_token),
@@ -239,15 +260,30 @@ export async function loadRunHelperVersion(db: Db, runId: number): Promise<strin
  * (`--allowedTools`); null when the run has no call or its arguments name no tool list. 1 statement.
  */
 export async function loadRunAllowedTools(db: Db, runId: number): Promise<string[] | null> {
+  return argsOf(await latestBundle(db, runId, "runners.loadRunAllowedTools"));
+}
+
+/** Whether the latest call of agent run `runId` starts subagents of its own (its `claude` hints carry `--agents` definitions). 1 statement. */
+export async function loadRunHasSubagents(db: Db, runId: number): Promise<boolean> {
+  const b = await latestBundle(db, runId, "runners.loadRunHasSubagents");
+  return typeof b?.hints?.claude?.agents === "string";
+}
+
+type StoredHints = { hints?: { claude?: { args?: unknown; agents?: unknown } } };
+/** The bundle of agent run `runId`'s latest call, parsed; null when it has none or it does not parse. */
+async function latestBundle(db: Db, runId: number, label: string): Promise<StoredHints | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label: "runners.loadRunAllowedTools" });
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label });
   if (!r) return null;
-  let args: unknown;
   try {
-    args = (JSON.parse(r.bundle) as { hints?: { claude?: { args?: unknown } } }).hints?.claude?.args;
+    return JSON.parse(r.bundle) as StoredHints;
   } catch {
     return null;
   }
+}
+
+function argsOf(b: StoredHints | null): string[] | null {
+  const args = b?.hints?.claude?.args;
   if (!Array.isArray(args)) return null;
   const i = args.indexOf("--allowedTools");
   return i >= 0 && typeof args[i + 1] === "string" ? (args[i + 1] as string).split(",") : null;

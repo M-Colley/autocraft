@@ -12,6 +12,7 @@
 // item_changes rows are inserted by the row triggers themselves; the old core's planner consumes them by key (src/db/plan-triggers.ts).
 // The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
 import { widenTaskKindsPg } from "./task-kinds.ts";
+import { widenTrainJobsPg, widenTrainVerdictsPg } from "./train-kinds.ts";
 import { createHash } from "node:crypto";
 import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_CHANNELS, TOPICS } from "./live.ts";
 import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
@@ -24,10 +25,12 @@ import { sonarOptionalPg, SONAR_OPTIONAL_VERSION } from "./sonar-optional.ts";
 import { sonarPrefixPg, SONAR_PREFIX_VERSION } from "./sonar-prefix.ts";
 import { repoSwitchPg, REPO_SWITCH_VERSION } from "./repo-switch.ts";
 import { switchOffUnapprovedPg, SWITCH_OFF_VERSION } from "./switch-off-unapproved.ts";
+import { repoGatesPg, REPO_GATES_VERSION } from "./repo-gates.ts";
 import { runsRecheckPg, RUNS_RECHECK_VERSION } from "./runs-recheck.ts";
 import { ownersExplicitPg, OWNERS_EXPLICIT_VERSION } from "./owners-explicit.ts";
 import { linksOnRowsPg, LINKS_ON_ROWS_VERSION } from "./links-on-rows.ts";
 import { weightAutoPg, WEIGHT_AUTO_VERSION } from "./weight-auto.ts";
+import { carPrsRetiredPg, CAR_PRS_RETIRED_VERSION } from "./car-prs-retired.ts";
 import { workspacesOffPg, WORKSPACES_OFF_VERSION } from "./workspaces-off.ts";
 import { passRecordsEndedPg, PASS_RECORDS_ENDED_VERSION } from "./pass-records-ended.ts";
 import { inboxKeysPg, INBOX_KEYS_VERSION } from "./inbox-keys.ts";
@@ -201,7 +204,7 @@ const retired = (name: keyof typeof RETIRED_MIGRATIONS): string => `${name} ${RE
 /** The schema stamp a migrated Postgres database stores in settings: the schema file's stamp and the trigger and view generators. */
 export function pgStamp(): string {
   return stamp ??= createHash("sha256").update(pgSchemaStamp()).update(pgTriggerSql()).update(JSON.stringify(pgScopeViews("app"))).update(PIN_SEARCH_PATH)
-    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`workspaces-off ${WORKSPACES_OFF_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).update(`takeover-hours ${TAKEOVER_HOURS_VERSION}`).update(`build-class-auto ${BUILD_CLASS_AUTO_VERSION}`).update(`sonar-prefix ${SONAR_PREFIX_VERSION}`).update(`pass-records-ended ${PASS_RECORDS_ENDED_VERSION}`).update(`inbox-keys ${INBOX_KEYS_VERSION}`).update(`outside-budget-only ${OUTSIDE_BUDGET_ONLY_VERSION}`).digest("hex").slice(0, 16);
+    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`workspaces-off ${WORKSPACES_OFF_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).update(`takeover-hours ${TAKEOVER_HOURS_VERSION}`).update(`build-class-auto ${BUILD_CLASS_AUTO_VERSION}`).update(`sonar-prefix ${SONAR_PREFIX_VERSION}`).update(`pass-records-ended ${PASS_RECORDS_ENDED_VERSION}`).update(`inbox-keys ${INBOX_KEYS_VERSION}`).update(`outside-budget-only ${OUTSIDE_BUDGET_ONLY_VERSION}`).update(`repo-gates ${REPO_GATES_VERSION}`).update(`car-prs-retired ${CAR_PRS_RETIRED_VERSION}`).digest("hex").slice(0, 16);
 }
 
 export type { PgClient };
@@ -278,6 +281,7 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "sonarcloud prefix in optional checks", table: "settings", run: () => sonarPrefixPg(client) });
     await m.step({ label: "repo switches", table: "tracked_repos", run: () => repoSwitchPg(client) });
     await m.step({ label: "switch off unapproved repos", table: "tracked_repos", run: () => switchOffUnapprovedPg(client) });
+    await m.step({ label: "fix and merge switches", table: "tracked_repos", run: () => repoGatesPg(client) });
     await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
     await m.step({ label: "explicit repo owners", table: "repos", run: () => ownersExplicitPg(client) });
     await m.step({ label: "ignores on item rows", table: "item_links", run: () => linksOnRowsPg(client) });
@@ -289,7 +293,10 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "pass records of ended tasks", table: "task_runs", run: () => passRecordsEndedPg(client) });
     await m.step({ label: "inbox event keys", table: "item_event_inbox", run: () => inboxKeysPg(client) });
     await m.step({ label: "plan task kind", table: "tasks", run: () => widenTaskKindsPg(client) });
+    await m.step({ label: "car check job kind", table: "train_jobs", run: () => widenTrainJobsPg(client) });
+    await m.step({ label: "car check verdict source", table: "train_verdicts", run: () => widenTrainVerdictsPg(client) });
     await m.step({ label: "outside-author daily budget only", table: "outside_holds", run: () => outsideBudgetOnlyPg(client) });
+    await m.step({ label: "integration PRs of cars ended before spares", table: "merge_batches", run: () => carPrsRetiredPg(client) });
     // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
     await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });
     await copyStatePg(client, m);

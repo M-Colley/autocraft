@@ -20,19 +20,20 @@
 // PR's branch. Every car fix is reviewed by a model in front of the push check (src/task/review/resolution.ts), as it rides into the
 // default branch inside the PR's merge.
 import type { Db } from "../../db/index.ts";
-import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
+import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindContext, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { loadBatches } from "../../data/merge/index.ts";
+import { loadBatches, loadEjectionsAt } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
+import { loadTask, pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
-import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
 import type { Git } from "../../github/git.ts";
 import { carFixExtras, itemTitle, resolutionReview, resolutionReviewInput, reviewedFirst, type ResolutionReviewer } from "../review/resolution.ts";
 import { gh } from "../review/diff.ts";
+import { keepUnpushed } from "../../build/clone-commit.ts";
 import { ciFixText } from "./prompt-text.ts";
 import { failedOf, pushingEnd } from "./report.ts";
 import { branchOf, defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, workflowsBetween, type BranchRead, type MergeSource } from "./update.ts";
@@ -47,7 +48,29 @@ export const ciFixKind: KindModule = {
   scopeSentence: () => SCOPE_SENTENCES["ci-fix"]!,
   end: (task, report) => pushingEnd(report, task.item.repo, {}, report.notThePrs === true && !onRedMain(task) ? { notThePrs: true } : {}),
   run: (db, task, run, deps) => runCiFix(db, task, run, { session: deps.session, gate: deps.gate }),
+  context: ejectionContext,
 };
+
+/**
+ * The evidence of the ejection a CI fix of a car the PR was ejected from works on (KindContext.ejection): the ejection at the
+ * task's head from that car, and the car triage that named the PR when a triage made it (the task its reason names,
+ * failure.ts). None for any other CI fix, or once the ejection is gone (found wrong, or the head is not the one ejected).
+ */
+/** The triage task a triage ejection's reason names (failure.ts: "... names it (task #N)"). */
+const TRIAGE_TASK = /\(task #(\d+)\)$/;
+
+async function ejectionContext(db: Db, task: Task): Promise<KindContext> {
+  const none: KindContext = { text: null, files: [] };
+  const batch = task.trigger.failedBatch;
+  if (!batch || task.trigger.carFix || !task.headAtStart) return none;
+  const key = { repo: task.item.repo, number: task.item.number, head: task.headAtStart };
+  const e = (await loadEjectionsAt(db, [key])).get(`${key.repo}#${key.number}@${key.head}`);
+  if (!e || e.car !== batch.id) return none;
+  const id = e.source === "triage" ? Number(TRIAGE_TASK.exec(e.reason ?? "")?.[1] ?? NaN) : NaN;
+  const t = Number.isSafeInteger(id) ? await loadTask(db, id) : null;
+  const said = t?.trigger.carFix && t.item.repo === key.repo && t.result?.carTriage?.culprits.includes(key.number) ? t.result.carTriage : null;
+  return { ...none, ejection: { source: e.source, held: e.outcome === "held", triage: said ? { why: said.why, ran: said.ran } : null } };
+}
 
 /**
  * What the failing CI runs at a PR head tested: `merge` when one of them is a pull_request run (it tests the head merged with
@@ -88,7 +111,7 @@ export type CiFixDeps = {
   pinNoLog?: (db: Db, runId: number, checks: string[] | null) => Promise<void>;
 };
 
-/** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
+/** The ref that keeps an item's ci-fix seed in AutoCraft's clone. The launcher, which may have another clone, gets it from the database (keepUnpushed). */
 export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fix/${number}`;
 
 /**
@@ -104,7 +127,7 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * same PR head, and the session goes on in its workspace (session.ts resumedSeed). A commit the CI names and the branch holds is
  * merged instead, whatever the run recorded, so a restart that finds another named commit makes another seed.
  */
-export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
+export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; followsDefault?: true; git: Git; head: string } | null> {
   const head = task.headAtStart;
   // AutoCraft's build and test (a repo with no CI) tested the bare head.
   if (!head || task.trigger.buildTask !== undefined) return null;
@@ -146,11 +169,14 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   if (tree === null) return null;
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   // Dated at its later parent, so the same merge is the same commit at every try: a try a restart cut off makes again, in a
-  // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so it cannot be fetched).
+  // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so GitHub does not have it).
   const times = (await s.git.must(["log", "--no-walk=unsorted", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
   const commit = await s.git.commitMerge(tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
-  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
+  await keepUnpushed(db, s.git, task.item.repo, commit);
+  // `followsDefault`: the merged commit is the default branch's tip (or the run's pin of it), not one the CI named, so the next try
+  // after the default branch moves merges another commit.
+  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), ...(!(holds && named) && { followsDefault: true as const }), git: s.git, head: s.head };
 }
 
 /**
@@ -311,7 +337,7 @@ async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Pr
   }
   const kind: KindModule = {
     ...ciFixKind,
-    seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
+    seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha], ...(m.followsDefault && { followsDefault: true as const }) }),
     prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) }, onHead: workflows.length > 0 }),
   };
   if (!workflows.length) return await runTask(db, task, run, kind, deps.session);
@@ -392,7 +418,7 @@ async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix:
     const side = await (deps.source ?? mergeSource)(db, task);
     git = side.git;
     for (const sha of [fix.tip, fix.base]) {
-      if ((await side.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 || await side.git.fetchCommit(ownerOf(task.item.repo), task.item.repo, sha)) continue;
+      if ((await side.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 || await side.git.fetchCommit(ownerOf(task.item.repo), ghNameOf(task.item.repo), sha)) continue;
       return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The merge car's commit ${sha.slice(0, 8)} is no longer in AutoCraft's clone or on GitHub: the merge queue goes on without a fix of the car.` } };
     }
   } catch (e) {

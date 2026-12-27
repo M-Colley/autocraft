@@ -3,7 +3,7 @@
 // lets the sync poll only as a backstop (src/mirror.ts pollReason). A push or completed check suite on a default branch makes the
 // default-branch CI poll due, and a push there wakes the repo's merge pass. A new comment addressed to the app with a command (src/github/commands.ts) also
 // queues that command, with the commenter and the comment's id. An installation delivery is checked against the allowed
-// owners (src/github/allowed-owners.ts). Nothing else in the payload is stored, and none of it reaches a prompt.
+// owners (src/github/allowed-owners.ts). A `repository` rename or transfer updates the repo's row by its GitHub id at once. Nothing else in the payload is stored, and none of it reaches a prompt.
 import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
@@ -11,13 +11,13 @@ import { ONE_QUERY, Transient, backgroundWritesApplied, writeItemNodes, type Que
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
 import { noteUnits } from "../db/path-meter.ts";
-import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
+import { ghRepo, knownOwner, ownedBy, ownerOf, resolveRepo } from "../owners.ts";
+import { reloadRepoOwners } from "../repos.ts";
 import type { Db } from "../db/index.ts";
-import { listItems, loadStoredComment, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
+import { listItems, loadStoredComment, moveRepos, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { activeBatchRepos, clearRunDenials, wakeMergeLane } from "../data/merge/index.ts";
+import { activeBatchRepos, clearRunDenials, queueMergeJobs, suiteMovesCar, wakeMergeLane } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
-import { enqueueJobs } from "../data/jobs/index.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;
@@ -32,17 +32,15 @@ const num = (v: unknown): number | null => (typeof v === "number" && Number.isIn
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
 
-/** The tracked repo name for a payload's `owner/name`, or null when AutoCraft does not track it. */
+/** The key of the tracked repo a payload's `repository` is (by its id, else its exact `owner/name`), or null when AutoCraft does not track it. */
 async function trackedName(db: Db, payload: Obj): Promise<string | null> {
-  const full = obj(payload.repository).full_name;
+  const repository = obj(payload.repository);
+  const full = repository.full_name;
   if (typeof full !== "string") return null;
   const i = full.indexOf("/");
   if (i < 1) return null;
-  const owner = full.slice(0, i);
-  const name = full.slice(i + 1);
-  if (!(await loadTrackedRepos(db, [name])).has(name)) return null;
-  // A repo another process tracked a moment ago is read again rather than dropped.
-  return (await ensureOwner(name))?.toLowerCase() === owner.toLowerCase() ? name : null;
+  const key = await resolveRepo({ id: num(repository.id), owner: full.slice(0, i), name: full.slice(i + 1) });
+  return key !== null && (await loadTrackedRepos(db, [key])).has(key) ? key : null;
 }
 
 /**
@@ -120,17 +118,22 @@ const isoS = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 const CORE_USER = "core";
 
 /**
- * A push to the default branch of a repo with a merge queue or cars in flight, or a check suite that completed in a repo with cars
- * in flight (`carsOnly`): the repo's merge lane is due now and a `merge` job is queued, so its merge pass sees the new head (an
+ * A push to the default branch of a repo with a merge queue or cars in flight, or a check suite that ended on
+ * commit `suite` and can move a car in flight (suiteMovesCar): the repo's merge lane is due now and its `merge` job is queued, so its merge pass sees the new head (an
  * outside push rebuilds the train on it, the train's own landing is confirmed) or the car's CI without waiting for the queue poll.
- * A job already queued takes it. A failure is logged; the queue poll is the backstop.
+ * A job already queued takes it, and one that runs queues the next as it ends. A failure is logged; the queue poll is the backstop.
  */
-async function wakeMergePass(db: Db, repo: string, o: { carsOnly?: boolean } = {}): Promise<void> {
+async function wakeMergePass(db: Db, repo: string, suite?: { sha: string; onMain: boolean }): Promise<void> {
   try {
-    const [queued, cars] = await Promise.all([o.carsOnly ? Promise.resolve<string[]>([]) : mergeQueueRepos(db), activeBatchRepos(db)]);
-    if (!queued.includes(repo) && !cars.includes(repo)) return;
-    await wakeMergeLane(db, repo, new Date().toISOString());
-    await enqueueJobs(db, [{ step: "merge", params: {}, repo: null, by: CORE_USER }]);
+    if (suite) {
+      if (!(await suiteMovesCar(db, repo, suite.sha, suite.onMain))) return;
+    } else {
+      const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
+      if (!queued.includes(repo) && !cars.includes(repo)) return;
+    }
+    const at = new Date().toISOString();
+    await wakeMergeLane(db, repo, at);
+    await queueMergeJobs(db, { at, by: CORE_USER });
   } catch (e) {
     console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
@@ -175,7 +178,7 @@ export async function queueDelivery(db: Db, event: string, payload: unknown, now
   }
   if (touchesDefaultBranch(event, p)) await saveSyncState(db, { main_ci_polled_at: null });
   if (event === "push" && touchesDefaultBranch(event, p)) await wakeMergePass(db, repo);
-  else if (event === "check_suite" && p.action === "completed") await wakeMergePass(db, repo, { carsOnly: true });
+  else if (event === "check_suite" && p.action === "completed") await wakeMergePass(db, repo, { sha: String(obj(p.check_suite).head_sha ?? ""), onMain: touchesDefaultBranch(event, p) });
   let numbers = await itemNumbers(db, repo, event, p);
   if (numbers.length === 1 && await holdsOwnChange(db, repo, numbers[0]!, event, p, appSlug)) numbers = [];
   if (!numbers.length) return 0;
@@ -205,7 +208,41 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
     void permissionsChanged(db, event, payload).catch((e: unknown) => console.log(`webhook ${event}: CI run approvals: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
     return { status: 202, queued: 0 };
   }
+  if (event === "repository") {
+    try {
+      await repositoryMoved(db, payload);
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      console.log(`webhook repository: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+    return { status: 202, queued: 0 };
+  }
   return { status: 202, queued: await queueDelivery(db, event, payload, new Date(), appSlug) };
+}
+
+/**
+ * A `repository` delivery: a rename or transfer updates the repo's row at once, found by its GitHub id, else by the owner and name
+ * it had before, with the sync's rules (moveRepos). The key stays. Returns the key of the row that holds the repo, or null when no
+ * row is it or the delivery is another action.
+ */
+export async function repositoryMoved(db: Db, payload: unknown): Promise<string | null> {
+  const p = obj(payload);
+  if (p.action !== "renamed" && p.action !== "transferred") return null;
+  const repository = obj(p.repository);
+  const id = num(repository.id);
+  const name = repository.name;
+  const owner = obj(repository.owner).login;
+  if (id === null || typeof name !== "string" || !name || typeof owner !== "string" || !owner) return null;
+  const changes = obj(p.changes);
+  const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  const from = obj(obj(changes.owner).from);
+  const fromName = text(obj(obj(changes.repository).name).from) ?? name;
+  const fromOwner = text(obj(from.user).login) ?? text(obj(from.organization).login) ?? owner;
+  const key = await resolveRepo({ id, owner: fromOwner, name: fromName });
+  if (key === null) return null;
+  const [held] = await moveRepos(db, [{ key, owner, name, github_id: id }], "webhook");
+  await reloadRepoOwners(db);
+  return held ?? null;
 }
 
 /**
@@ -289,7 +326,7 @@ export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: Dr
       const readAt = new Date();
       unanswered++;
       try {
-        const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
+        const data = await client.query(ONE_QUERY, { ...ghRepo(r.repo), number: r.number });
         return { r, repo: r.repo, n: data.repository?.issueOrPullRequest, readAt };
       } catch (e) {
         opts.log?.(`webhook re-read ${r.repo}#${r.number}: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
@@ -315,7 +352,7 @@ export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: Dr
       opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
     }
     // The batch's events (an `opened` creates the item's core row) are applied in the background: its requests go only once they
-    // are, so a command in another process (the runner's, src/github/commands.ts) that waits while its new item's read is queued
+    // are, or once the core has held them up for APPLY_WAIT_MS (the command then finds them stored), so a command in another process (the runner's, src/github/commands.ts) that waits while its new item's read is queued
     // finds the item's core row when it goes on.
     await backgroundWritesApplied(db);
     finished = gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at }));

@@ -6,6 +6,7 @@ import type { Command } from "../commands/contract.ts";
 import type { QueueWait } from "../merge/train/types.ts";
 import type { Task } from "../task/contract.ts";
 import { locale as activeLocale, setLocale, t } from "../i18n/index.ts";
+import { stepSwitch, TRAIN_NAME } from "../core/scope.ts";
 
 /** Runs `fn` with the given locale active (the i18n module holds one process-wide locale), then restores the previous one. */
 function inLocale<T>(locale: string | undefined, fn: () => T): T {
@@ -207,24 +208,26 @@ export function waitLine(wait: Wait, locale?: string): string {
 
 /** A PR in the merge queue: what the close rule waits for before a car takes it (CiWait `close`), when the train told it. */
 function queueSaid(close: QueueWait | undefined): Draft {
-  const head = t("Waiting in the landing queue for the next car");
-  if (!close) return said(t("Waiting in the landing queue for the next car; ends when a car takes it."), head);
+  const head = t("Waiting in the merge train for the next car");
+  if (!close) return said(t("Waiting in the merge train for the next car; ends when a car takes it."), head);
   if (close.kind === "unreadable") {
     const line = close.until
-      ? t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) })
-      : t("Waiting in the landing queue: cars are built without it because {why}; a new head or a new AutoCraft release ends it.", { why: close.why });
-    return said(line, t("Waiting in the landing queue: its head could not be read"));
+      ? t("Waiting in the merge train: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) })
+      : t("Waiting in the merge train: cars are built without it because {why}; a new head or a new AutoCraft release ends it.", { why: close.why });
+    return said(line, t("Waiting in the merge train: its head could not be read"));
   }
   if (close.kind === "resolution") {
-    return said(t("Waiting in the landing queue: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the landing queue for #{n}'s conflict resolution", { n: close.behind }));
+    return said(t("Waiting in the merge train: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the merge train for #{n}'s conflict resolution", { n: close.behind }));
   }
+  if (close.kind === "next-pass") return said(t("Waiting in the merge train for the next car; the next merge pass closes one; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
+    : close.kind === "conflict" ? t("the car ahead that conflicts with the default branch to be rebuilt")
     : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved")
     : close.kind === "publish" ? t("cars to publish again: a new AutoCraft release, a move of the default branch or a newly queued PR") : t("a running car to finish");
   return close.until
-    ? said(t("Waiting in the landing queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
-    : said(t("Waiting in the landing queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
+    ? said(t("Waiting in the merge train for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
+    : said(t("Waiting in the merge train for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
 }
 
 /** A wait's sentence; publicly a case shows its own words only when it opts in, else its kind's generic form (WAIT_PUBLIC). */
@@ -243,6 +246,10 @@ function waitDraft(wait: Wait): Draft {
         return shown(d.main.checks.length
           ? said(t("Waiting for {checks} to pass on the default branch; ends when it is green there.", { checks }), t("Waiting for {checks} to pass on the default branch", { checks: plain(checks) }))
           : said(t("Waiting for the default branch's failing checks to pass; ends when it is green there."), t("Waiting for the default branch's failing checks to pass")));
+      }
+      if (d.batch !== undefined && d.approvedHead) {
+        const v = { approved: short(d.approvedHead), car: carName(d), head: short(d.head) };
+        return shown(said(t("The approved version at {approved} is in {car}; the newer commits at {head} go on once it landed or left the merge train.", v), t("The approved version at {approved} is in {car}", v)));
       }
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
@@ -382,6 +389,12 @@ function waitDraft(wait: Wait): Draft {
             ? said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo), or at {until} when a person is asked.", { head, n: CI_READ_PER_REPO, until: when(d.until) }), headline)
             : said(t("Waiting for AutoCraft to read the checks at {head} from GitHub; ends when its CI read stores them (each pass reads heads with no reading first, up to {n} PRs per repo).", { head, n: CI_READ_PER_REPO }), headline);
         }
+        case "sensitive": {
+          const head = d.head ? short(d.head) : t("the head"), reason = d.reason ? ` (${oneLine(d.reason.replaceAll(";", ","), 120)})` : "";
+          const line = d.until ? t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; the pull request keeps its place in the merge queue meanwhile, and the check is looked at again at {until} at the latest.", { head, reason, until: when(d.until) })
+            : t("Waiting to read {head} from GitHub for the automatic merge rule's content check{reason}; it is read again at the item's next step or sweep, and the pull request does not merge before.", { head, reason });
+          return said(line, t("Waiting to read {head} from GitHub for the automatic merge rule's content check", { head }));
+        }
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {
           const commit = d.pin?.commit.slice(0, 7) ?? "";
@@ -468,14 +481,22 @@ function waitDraft(wait: Wait): Draft {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));
       }
+      if (wait.detail.by === "disabled") {
+        const repo = refTail(wait.ref);
+        return shown(said(t("AutoCraft is off for {repo}: it starts nothing and writes nothing there; ends when a maintainer switches it on.", { repo }), t("AutoCraft is off for {repo}", { repo })));
+      }
       if (wait.detail.by === "switch") {
         if (wait.ref === "switch:*") return shown(said(t("Automatic work is switched off everywhere; ends when an operator switches it on."), t("Automatic work is switched off everywhere")));
         const repo = refTail(wait.ref);
+        // Each step waits on the repo's switch of its kind (src/core/scope.ts stepSwitch).
+        const kind = wait.detail.step === undefined ? "review" : stepSwitch(wait.detail.step);
+        if (kind === "fix") return shown(said(t("Automatic fixes are switched off for {repo}; ends when a maintainer switches them on.", { repo }), t("Automatic fixes are switched off for {repo}", { repo })));
+        if (kind === "merge") return shown(said(t("Automatic merges are switched off for {repo}; ends when a maintainer switches them on.", { repo }), t("Automatic merges are switched off for {repo}", { repo })));
         return shown(said(t("Automatic work is switched off for {repo}; ends when a maintainer switches it on.", { repo }), t("Automatic work is switched off for {repo}", { repo })));
       }
       if (wait.detail.by === "breaker" && wait.ref.startsWith("breaker:merge:")) {
         const repo = wait.ref.slice("breaker:merge:".length);
-        return said(t("Merges of {repo} are paused by a breaker; ends when a maintainer resumes the merges.", { repo }), t("Merges of {repo} are paused by a breaker", { repo }));
+        return said(t("{train} off for {repo}; it goes on when a maintainer switches it on.", { train: TRAIN_NAME, repo }), t("{train} off for {repo}", { train: TRAIN_NAME, repo }));
       }
       const step = refTail(wait.ref);
       return said(t("The {step} breaker is open; ends when a maintainer resumes it.", { step }), t("The {step} breaker is open", { step }));
@@ -489,6 +510,11 @@ function waitDraft(wait: Wait): Draft {
         const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
         return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }), t("The diff at {head} could not be read", { head }));
       };
+      if ("diff" in wait.detail && wait.detail.diff.beside) {
+        const head = wait.detail.diff.head.slice(0, 7), reason = oneLine(wait.detail.diff.error, 160);
+        return said(t("The automatic merge rule's content check could not be made at {head}: {reason}; tried again at {until}.", { head, reason, until }),
+          t("The automatic merge rule's content check could not be made at {head}: {reason}", { head, reason }), t("The automatic merge rule's content check could not be made at {head}", { head }));
+      }
       if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
       if ("ci" in wait.detail) return said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until }), t("AutoCraft CI could not run"));
       if (wait.detail.unread) return unreadSaid(wait.detail.unread);
@@ -520,7 +546,7 @@ function waitDraft(wait: Wait): Draft {
 function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
-    case "repin-failed": return t("The landing queue could not repin its dependency");
+    case "repin-failed": return t("The merge train could not repin its dependency");
     case "protected-file": return t("The fix needs a protected file only a person can change");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
@@ -530,12 +556,14 @@ function cannotWhy(rule: string | null): string {
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "ci-undiagnosed": return t("A failing check has no readable log");
     case "ci-unread": return t("The checks at this head could not be read");
-    case "diff-unread": return t("The diff at this head could not be read");
+    case "diff-unread": return t("The change at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
     case "lint-timeout": return t("Its lint keeps hitting its time limit");
     case "stale-lock": return t("Its Cargo.lock is missing or does not match its manifests");
+    case "build-scope": return t("No build may run for it while automatic work is off for its repository");
+    case "patch-unbuildable": return t("Its change does not apply to the base AutoCraft builds it on");
     default: return t("Only a person can do the next step");
   }
 }

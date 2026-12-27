@@ -8,7 +8,8 @@ import { test } from "node:test";
 import { queueSyncRequests } from "../../src/data/mirror/index.ts";
 import { DRAIN_BATCH } from "../../src/github/webhooks.ts";
 import { lowPriority, reconcileRepo } from "../../src/mirror.ts";
-import { BULK_RESERVE, rereadBehind, rereadRound } from "../../src/sync/lanes.ts";
+import { rereadBehind, rereadRound } from "../../src/sync/lanes.ts";
+import { BULK_RESERVE } from "../../src/sync/lane-names.ts";
 import { validating } from "../gql.ts";
 import { connectDb } from "../helpers/raw-db.ts";
 import { putRepos } from "../helpers/repos.ts";
@@ -28,7 +29,7 @@ const TRIPS_PER_PAGE = 5;
 
 /** An open issue of `a` as GitHub's item queries return it. */
 const issue = (number: number) => ({
-  __typename: "Issue", repository: { name: "a", owner: { login: "storytold" } }, number, title: "t", body: "", url: "u", author: { login: "x" },
+  __typename: "Issue", repository: { name: "a", owner: { login: "home-org" } }, number, title: "t", body: "", url: "u", author: { login: "x" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
 });

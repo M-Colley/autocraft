@@ -5,11 +5,14 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
-import { boundCallsOf, boundCallsQuery, envsColumns, envsOf, envWorkspacesQuery, workspacesByIdQuery, workspacesOf, type BoundCall, type EnvRecord, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
+import {
+  boundCallsOf, boundCallsQuery, envsColumns, envsOf, envWorkspacesQuery, repoBasisColumns, repoBasisOf, seedFetchQuery, workspacesByIdQuery, workspacesOf,
+  type BoundCall, type EnvRecord, type SeedFetchCall, type WorkspaceBasis, type WorkspaceRow, type WorkspaceStateName,
+} from "../build/index.ts";
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
 import { earlierTasksOf, earlierTasksQuery, earlierTriesOf, earlierTriesQuery, liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery, type EarlierTask, type EarlierTry } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -69,6 +72,14 @@ export async function loadTask(db: Db, id: number): Promise<Task | null> {
   return r ? taskOf(r as TaskDbRow) : null;
 }
 
+/** The repo's merge train car triages (ci-fix with TaskTrigger.carFix) done at or after `since`, oldest first. */
+export async function carTriagesDone(db: Db, repo: string, since: string): Promise<Task[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("state", "=", "done").where("ended_at", ">=", since)
+    .where("repo", "=", repo).where("kind", "=", "ci-fix").orderBy("id"), { label: "task.carTriagesDone" });
+  return rows.map((r) => taskOf(r as TaskDbRow)).filter((t) => t.trigger.carFix);
+}
+
 /** The item's live tasks (queued or running), oldest first. */
 export async function liveTasks(db: Db, item: ItemKey): Promise<Task[]> {
   const q = queryDb(db);
@@ -91,13 +102,22 @@ export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number
 
 /**
  * The repo's PRs whose conflict resolution on AutoCraft's side is being made now (a live `conflict` task with `batchResolve`), each at
- * the head it resolves with the time its task was made, oldest task first.
+ * the head it resolves with the time its task was made, oldest task first. A queued task counts only while a Task Runner may claim it:
+ * past its backoff (`not_before`), on an item that works or waits for a runner (src/runner/core-route.ts routesNow). A task its item
+ * holds (an infra wait, a pause, a question, a park) makes no resolution, so no other PR waits for it; it counts again once its item
+ * routes it. A task whose item has no row is the reducer's to start or end, and counts.
  */
-export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string; at: string }[]> {
+export async function liveOwnSideResolutions(db: Db, repo: string, now = new Date().toISOString()): Promise<{ number: number; head: string; at: string }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", repo).where("kind", "=", "conflict")
-    .where("state", "in", ["queued", "running"]).orderBy("id"));
-  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart, at: t.createdAt }] : []));
+  const rows = await q.all(q.k.selectFrom("tasks as t").leftJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+    .select(["t.number", "t.trigger", "t.head_at_start", "t.created_at", "t.state", "t.not_before", "s.state as item_state", "s.wait_kind"])
+    .where("t.repo", "=", repo).where("t.kind", "=", "conflict").where("t.state", "in", ["queued", "running"]).orderBy("t.id"));
+  return rows.flatMap((r) => {
+    if (!parse<TaskTrigger>(r.trigger as string | null, {}).batchResolve || r.head_at_start === null) return [];
+    const routes = r.item_state === null || r.item_state === "working" || (r.item_state === "waiting" && r.wait_kind === "runner");
+    if (r.state === "queued" && (!routes || (r.not_before !== null && r.not_before > now))) return [];
+    return [{ number: Number(r.number), head: r.head_at_start, at: r.created_at }];
+  });
 }
 
 /** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
@@ -190,9 +210,36 @@ export async function tasksOfMany(db: Db, items: readonly ItemKey[], o: { limit:
   return out;
 }
 
+/** Every task of each item, oldest first, by `<repo>#<n>` (tasksOf over a set); an item with none is absent. 1 statement per chunk of 10,000 items. */
+export async function allTasksOf(db: Db, items: readonly ItemKey[]): Promise<Map<string, Task[]>> {
+  const out = new Map<string, Task[]>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) tasksFrom(await q.all(tasksAllQuery(db, part), { label: "task.allTasksOf" }), out);
+  return out;
+}
+
 /** Every task of `pairs`, oldest first (tasksOf's statement over a set, without a limit). */
 export const tasksAllQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).orderBy("id");
+
+/** Every task of each item, oldest first, by `<repo>#<n>` (tasksOf over a set); an item with none is absent. 1 statement. */
+export async function tasksOfAll(db: Db, items: readonly ItemKey[]): Promise<Map<string, Task[]>> {
+  if (!items.length) return new Map();
+  return tasksFrom(await queryDb(db).all(tasksAllQuery(db, items.map((i): [string, number] => [i.repo, i.number])), { label: "task.tasksOfAll" }));
+}
+
+/**
+ * The items' tasks of `kind` whose model session was asked at least once (ids), whatever became of the task: a run of it noted a call.
+ * The task alone does not say so, since a retry clears its session. A call that no Task Runner took (NO_ROOM, GIVEN_BACK) asked nobody. 1 statement.
+ */
+export async function askedSessions(db: Db, items: readonly ItemKey[], kind: TaskKind): Promise<Set<number>> {
+  if (!items.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("task_runs as r", "r.task_id", "t.id").select("t.id").distinct()
+    .where(kx.refIn(db, "t", items.map((i): [string, number] => [i.repo, i.number]))).where("t.kind", "=", kind).where("r.first_call_id", "is not", null)
+    .where((eb) => eb.or([eb("r.turns", ">", 0), eb("r.error", "is", null), eb.and([eb("r.error", "not like", `${NO_ROOM}%`), eb("r.error", "not like", `${GIVEN_BACK}%`)])])), { label: "task.askedSessions" });
+  return new Set(rows.map((r) => Number(r.id)));
+}
 
 /** The latest `limit` tasks of each of `pairs`, oldest first (tasksOfMany's statement). */
 export const tasksWindowQuery = (db: Db, pairs: readonly (readonly [string, number])[], limit: number) =>
@@ -371,8 +418,8 @@ export async function runningTasksOf(db: Db, ids: number[]): Promise<number[]> {
 
 /**
  * Whether a task's end leaves what started it in place: a nothing-to-do, a pushing kind that only replied, or a delta review
- * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), listed
- * parts whose code is not in the PR's own diff (`notInPr`), found that the branch cannot take the default branch's merge
+ * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), settled
+ * outside findings (`outside`), listed parts whose code is not in the PR's own diff (`notInPr`), found that the branch cannot take the default branch's merge
  * (`landing`: the PR goes to a merge batch), kept the head as it is for a batch (`resolution`), or found that a car's base
  * takes no resolution (`carBase`: the PR goes back to the merge queue).
  */
@@ -383,7 +430,7 @@ const legacyLanding = (result: TaskResult | null): boolean => {
 };
 
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.notInPr?.length && !result?.landing && !result?.resolution && !result?.carBase && !result?.unclean && !legacyLanding(result);
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.outside?.length && !result?.notInPr?.length && !result?.landing && !result?.resolution && !result?.carBase && !result?.unclean && !legacyLanding(result);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
@@ -873,7 +920,7 @@ type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
-  merged_default: string | null; no_log_checks: string | null;
+  merged_default: string | null; no_log_checks: string | null; turn_state: string | null;
 };
 /** Every column but pass_record and steer_record, read on their own where wanted: pass_record by a try that resumes or goes on from an earlier run, and to withdraw a run's calls (loadPassRecord); steer_record by a review run's steering, before and after each of its turns and at its end, and by a try that would go on from that run's passes (loadSteerRecord). */
 const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record" && c !== "steer_record");
@@ -921,8 +968,8 @@ const OLD_CANCELLED = /^the job was stopped: task \d+ is (cancelled|gone)\b/;
 export const cancelledRun = (endKind: string | null, layer: string | null, error: string | null): boolean =>
   endKind === "infra" && (layer === CANCELLED_LAYER || (layer === "runner" && OLD_CANCELLED.test(error ?? "")));
 
-/** What `end_data` holds for an infra end that names the live head its diff read found (InfraEnd.movedTo). */
-type InfraData = { movedTo?: string };
+/** What `end_data` holds for an infra end that names the live head its diff read found (InfraEnd.movedTo), or keeps the outside findings' outcomes (InfraEnd.outside). */
+type InfraData = Pick<InfraEnd, "movedTo" | "outside">;
 /** Whether a run's stored end is an infra end that names the live head its diff read found (InfraEnd.movedTo). */
 const movedEnd = (r: { end_kind: string | null; end_data: string | null }): boolean =>
   r.end_kind === "infra" && typeof parse<InfraData>(r.end_data, {}).movedTo === "string";
@@ -955,8 +1002,8 @@ function endOf(r: RunDbRow): RunEnd | null {
   const own = ownFault(r);
   if (r.end_kind === "infra") {
     if (own) return { end: "fault", error: r.error ?? "" };
-    const movedTo = parse<InfraData>(r.end_data, {}).movedTo;
-    return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "", ...(typeof movedTo === "string" && { movedTo }) };
+    const { movedTo, outside } = parse<InfraData>(r.end_data, {});
+    return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "", ...(typeof movedTo === "string" && { movedTo }), ...(outside && { outside }) };
   }
   const d = parse<OutcomeData>(r.end_data, {});
   if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(own ? { own: true as const } : {}) };
@@ -972,7 +1019,21 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.merged_default !== null && { mergedDefault: r.merged_default }),
   // SQL NULL is nothing recorded; the JSON text 'null' is a first read that found a log.
   ...(r.no_log_checks !== null && { noLogChecks: parse<string[] | null>(r.no_log_checks, null) }),
+  ...withTurnState(r.turn_state),
 });
+
+/** TaskRun.turnState of the stored JSON, when it reads as one. */
+function withTurnState(text: string | null): { turnState?: TurnState } {
+  const d = parse<Partial<TurnState> | null>(text, null);
+  if (!d || typeof d !== "object" || !Number.isSafeInteger(d.n) || !d.counts || typeof d.counts !== "object" || !Array.isArray(d.again) || !d.again.every((x) => typeof x === "string")) return {};
+  const c = d.counts as Partial<Record<keyof TurnCounts, unknown>>;
+  const k = (v: unknown): number => (Number.isSafeInteger(v) ? v as number : 0);
+  const lint = d.lint && typeof d.lint.call === "string" && d.lint.report && Array.isArray(d.lint.problems) ? d.lint : undefined;
+  return { turnState: {
+    n: d.n!, counts: { refusals: k(c.refusals), reportAsks: k(c.reportAsks), emptyAsks: k(c.emptyAsks), unusableAsks: k(c.unusableAsks), lintAsks: k(c.lintAsks) },
+    again: d.again, ...(lint && { lint }), ...(d.gated === true && { gated: true as const }),
+  } };
+}
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, restricted: 0 | 1 = 0): Promise<TaskRun> {
   const q = queryDb(db);
@@ -1047,19 +1108,19 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
   if (end.end === "infra" || end.end === "fault" || end.end === "cancelled") {
     error = end.error;
-    if (end.end === "infra" && end.movedTo !== undefined) endData = json({ movedTo: end.movedTo } satisfies InfraData);
+    if (end.end === "infra" && (end.movedTo !== undefined || end.outside)) endData = json({ ...(end.movedTo !== undefined && { movedTo: end.movedTo }), ...(end.outside && { outside: end.outside }) } satisfies InfraData);
   } else if (end.end === "unread") {
     error = end.error;
     endData = json({ head: end.head } satisfies UnreadData);
   } else if (end.end === "source-size") {
     error = end.error;
-    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting, ...(end.atLeast && { atLeast: end.atLeast }), ...(end.seen !== undefined && { seen: end.seen }) } satisfies SourceSizeData);
+    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting, ...(end.atLeast && { atLeast: end.atLeast }), ...(end.seen !== undefined && { seen: end.seen }), ...(end.outside && { outside: end.outside }) } satisfies SourceSizeData);
   } else if (end.end === "clone-incomplete") {
     error = end.error;
     endData = json({ head: end.head, on: end.on, missing: end.missing, lacks: end.lacks } satisfies CloneIncompleteData);
   } else if (end.end === "packages-missing") {
     error = end.error;
-    endData = json({ toolchain: end.toolchain, image: end.image, packages: end.packages, ...(end.more && { more: end.more }) } satisfies PackagesMissingData);
+    endData = json({ toolchain: end.toolchain, image: end.image, packages: end.packages, ...(end.more && { more: end.more }), ...(end.outside && { outside: end.outside }) } satisfies PackagesMissingData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
@@ -1071,7 +1132,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   const set = {
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "packages-missing" ? PACKAGES_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
-    ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
+    ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null, turn_state: null,
   };
   const keepsRecord = end.end === "stopped" || end.end === "infra";
   // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
@@ -1218,7 +1279,7 @@ export type RunRowPart = keyof typeof RUN_ROW_TOPICS;
 /**
  * What a wake of a task run (each start of its job: the first, a resume after a restart, or a wake from a park) reads beside the kept parts: the item's sessions, the run's
  * passes record, the calls `callIds` with the session each continues and the prompt it was queued with, the calls bound to the
- * workspace, the environments, the repo and the item (its `ref` row).
+ * workspace, the environments, the repo (with what a workspace of it is made from: WorkspaceBasis) and the item (its `ref` row).
  */
 export type RunRowsWake = {
   item: ItemKey; callIds: readonly number[];
@@ -1228,6 +1289,8 @@ export type RunRowsWake = {
   records?: boolean;
   /** The calls the run's passes record names, with the session each continues and the prompt it was queued with (an open one's). */
   passCalls?: boolean;
+  /** False: the calls bound to the workspace are left out (one that was only requested has none). */
+  bound?: false;
 };
 
 /** The rows readRunRows read; a kept part it skipped is undefined, and so is a part it was not asked for. */
@@ -1235,6 +1298,8 @@ export type RunRowsRead = {
   seqs: Record<RunRowPart, number>;
   task: Task | null | undefined;
   workspace: WorkspaceRow | null | undefined;
+  /** The workspace's latest seed fetch row (null: none); read and skipped with `workspace`. */
+  seedFetch?: SeedFetchCall | null;
   /** The run's steer record (null: none, or the run is gone). */
   steer?: ReviewSteer | null;
   /** The run's passes record (null: none, or the run is gone). */
@@ -1255,6 +1320,8 @@ export type RunRowsRead = {
   bound?: BoundCall[];
   envs?: EnvRecord[];
   repo?: RepoRow | null;
+  /** What a workspace of the repo is made from, besides the environments. */
+  repoBasis?: Omit<WorkspaceBasis, "envs">;
   item?: ItemOf<"ref"> | null;
 };
 
@@ -1264,7 +1331,8 @@ export type RunRowsRead = {
  * `slow`, that item's and repo's rows and the environments; with `envs`, the environments; with `earlierOf`, the ended tasks of
  * that session (earlierTasks). A kept part (one of RUN_ROW_TOPICS)
  * whose topic's counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read
- * it. The sessions, calls and runs have no counter of their own and are read whenever asked for. Inside a write transaction every
+ * it. The sessions, calls, runs and the repo's basis have no counter of their own and are read whenever asked for; a workspace's
+ * seed fetch goes by the workspace's counter, which its row's move to ready moves after the launcher recorded the fetch. Inside a write transaction every
  * part is read, as Postgres moves the counters only at commit.
  */
 export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; runId?: number; wake?: RunRowsWake; slow?: ItemKey; envs?: boolean; earlierOf?: number; kept: Partial<Record<RunRowPart, number>> }): Promise<RunRowsRead> {
@@ -1280,7 +1348,10 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
     seqs: k.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", [...new Set(Object.values(RUN_ROW_TOPICS))]),
     task: part(k.selectFrom("tasks").select(TASK_COLS).where("id", "=", o.taskId), "task"),
   };
-  if (o.workspaceId !== null) cols.workspace = part(workspacesByIdQuery(db, [o.workspaceId]), "workspace");
+  if (o.workspaceId !== null) {
+    cols.workspace = part(workspacesByIdQuery(db, [o.workspaceId]), "workspace");
+    cols.seedFetch = part(seedFetchQuery(db, o.workspaceId), "workspace");
+  }
   if (o.runId !== undefined) cols.steer = part(runRecordQuery(db, o.runId, "steer_record"), "steer");
   const w = o.wake;
   const slow = w?.item ?? o.slow;
@@ -1298,7 +1369,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
       // Only an open call is taken back, the only reader of its origin.
       cols.passOrigins = callOriginsQuery(db, named).where((eb) => eb.or([eb("state", "in", ["queued", "leased"]), eb.and([eb("state", "=", "done"), eb("consumed_at", "is", null)])]));
     }
-    if (o.workspaceId !== null) cols.bound = boundCallsQuery(db, o.workspaceId);
+    if (o.workspaceId !== null && w.bound !== false) cols.bound = boundCallsQuery(db, o.workspaceId);
     if (w.try !== undefined) {
       cols.runs = runsQuery(db, o.taskId);
       cols.tries = earlierTriesQuery(db, o.taskId, w.try);
@@ -1312,6 +1383,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
   if (slow || o.envs) cols.envs = part(envsColumns(db).envs, "envs");
   if (slow) {
     cols.repo = part(reposQuery(db, { names: [slow.repo] }), "repo");
+    Object.assign(cols, repoBasisColumns(db, slow.repo));
     cols.item = part(itemsQuery(db, [slow], "ref"), "item");
   }
   const r = await kx.readColumns(db, cols, "task.readRunRows");
@@ -1319,6 +1391,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
   const task = r.task === null ? undefined : r.task[0] ? taskOf(r.task[0] as unknown as TaskDbRow) : null;
   const workspace = o.workspaceId === null ? null : r.workspace === null ? undefined : workspacesOf(r.workspace ?? []).get(o.workspaceId) ?? null;
   const out: RunRowsRead = { seqs: Object.fromEntries(Object.entries(RUN_ROW_TOPICS).map(([name, topic]) => [name, seq(topic)])) as Record<RunRowPart, number>, task, workspace };
+  if (o.workspaceId !== null && r.seedFetch !== null) out.seedFetch = (r.seedFetch?.[0] as SeedFetchCall | undefined) ?? null;
   if (o.runId !== undefined && r.steer !== null) out.steer = runRecordOf<ReviewSteer>(r.steer?.[0], "steer_record");
   if (w) {
     if (o.runId !== undefined) out.pass = runRecordOf<PassRecord>(r.pass?.[0], "pass_record");
@@ -1326,7 +1399,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
     out.calls = callsOf([...(r.calls ?? []), ...(r.passCalls ?? [])]);
     out.origins = new Map([...(r.origins ?? []), ...(r.passOrigins ?? [])].map((x) => [Number(x.id), callOriginOf(x as Parameters<typeof callOriginOf>[0])]));
     if (cols.passCalls) out.passCalls = [...new Set((r.passCalls ?? []).map((x) => Number(x.id)))];
-    if (o.workspaceId !== null) out.bound = boundCallsOf(r.bound ?? []);
+    if (cols.bound) out.bound = boundCallsOf(r.bound ?? []);
     if (w.try !== undefined) {
       out.runs = (r.runs ?? []).map((x) => runOf(x as unknown as RunDbRow));
       out.tries = earlierTriesOf(r.tries ?? []);
@@ -1339,6 +1412,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
   if (o.earlierOf !== undefined && !w) out.earlier = earlierTasksOf(r.earlier ?? []);
   if (cols.envs && r.envs !== null) out.envs = envsOf(r.envs ?? [], [], []);
   if (slow) {
+    out.repoBasis = repoBasisOf({ repoState: r.repoState ?? null, repoSize: r.repoSize ?? null }, slow.repo);
     if (r.repo !== null) out.repo = reposOf(r.repo ?? []).get(slow.repo) ?? null;
     if (r.item !== null) out.item = itemsFrom<"ref">(r.item ?? []).get(refKey(slow.repo, slow.number)) ?? null;
   }
@@ -1407,13 +1481,14 @@ export async function liveRuns(db: Db, o?: { runner?: string; taskId?: number })
   return liveRunsOf(await queryDb(db).all(liveRunsQuery(db, o)));
 }
 
-const liveRunsQuery = (db: Db, o?: { runner?: string; taskId?: number }) => {
+/** liveRuns' query, for a statement that carries it (FactsDeps.with), and the runs of its rows, or of the column that statement gave (JSON text). */
+export const liveRunsQuery = (db: Db, o?: { runner?: string; taskId?: number }) => {
   let sel = queryDb(db).k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
   if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
   if (o?.taskId !== undefined) sel = sel.where("task_id", "=", o.taskId);
   return sel.orderBy("id");
 };
-const liveRunsOf = (rows: readonly Record<string, unknown>[]): TaskRun[] => rows.map((r) => runOf(r as unknown as RunDbRow));
+export const liveRunsOf = (rows: unknown): TaskRun[] => (kx.columnRows(rows) ?? []).map((r) => runOf(r as unknown as RunDbRow));
 
 /** What the session environment's slot use reads (src/item/facts.ts workspacePool). */
 export type SlotUse = { workspaces: Map<number, WorkspaceRow>; runs: TaskRun[]; sessions: ItemSession[]; runTasks: Map<number, Task> };
@@ -1657,4 +1732,6 @@ export async function strandedTasks(db: Db, endedBefore: string): Promise<{ stra
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";
+export * from "./stop-work.ts";
 export * from "./stages.ts";
+export * from "./outside.ts";

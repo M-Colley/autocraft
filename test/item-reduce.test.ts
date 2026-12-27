@@ -14,13 +14,14 @@ import { applyIntent, reduce, reduceBatch, reduceItem, recheckItem, type ReduceD
 import { applyCommands } from "../src/commands/apply.ts";
 import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, preloadFacts, reviewFacts } from "../src/item/facts.ts";
 import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check.ts";
+import { GATES_OFF, type RepoGates } from "../src/core/scope.ts";
 import type { AheadView } from "../src/runner/core-route.ts";
 import type { RunnerRow } from "../src/data/runners/types.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
-import { ensureItemRow, itemsWaitingOn, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, itemsWaitingOn, liveSignature, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadTask, loadTaskRuns, moveTask, runsOf, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
@@ -32,6 +33,8 @@ async function migratedDb() {
   return Object.assign(await t.open({ app: true }), { close: () => t.close() });
 }
 import { connectDb } from "./helpers/raw-db.ts";
+
+const ON_GATES: RepoGates = { review: true, fix: true, merge: true };
 
 const T0 = "2026-11-29T10:00:00.000Z";
 const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
@@ -68,6 +71,14 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async (_db, item) => structuredClone(s.rows.get(itemId(item)) ?? null),
     lockItemRowApplied: async (_db, item, keys) => ({ row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))) }),
+    lockItemRowsApplied: async (_db, items) => new Map(items.map(({ item, keys }) => [itemId(item), { row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))), live: liveSignature(liveOf(item)), question: null }])),
+    loadItemRows: async (_db, items) => new Map(items.flatMap((item) => { const r = s.rows.get(itemId(item)); return r ? [[itemId(item), structuredClone(r)] as const] : []; })),
+    eventsApplied: async (_db, keyed) => new Set(keyed.filter(({ item, key: k }) => s.lines.some((l) => l.item === itemId(item) && l.key === k)).map(({ item, key: k }) => `${itemId(item)}:${k}`)),
+    preloadFactsMany: async (db, items, now) => {
+      const facts = new Map((await Promise.all(items.map(async (item) => [itemId(item), await deps.loadFacts!(db, item, now)] as const))).flatMap(([id, f]) => (f ? [[id, f] as const] : [])));
+      const rows = new Map(items.flatMap((item) => { const r = s.rows.get(itemId(item)); return r ? [[itemId(item), structuredClone(r)] as const] : []; }));
+      return { facts, pre: { g: { rows, live: new Map(items.map((item) => [itemId(item), structuredClone(liveOf(item))])), openQuestions: new Map() }, kept: null, headRead: new Map() } } as never;
+    },
     ensureItemRow: async (_db, item, kind) => { const r = rowOf(item.number, { item, kind }); s.rows.set(itemId(item), r); return r; },
     writeItemRow: async (_db, row, version) => {
       const cur = s.rows.get(itemId(row.item));
@@ -143,6 +154,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     preloadFacts: async () => null,
     trackedRepos: async () => [],
     endItemSessions: async () => 0,
+    stopWork: async () => 0,
   };
   return { s, deps };
 }
@@ -231,7 +243,7 @@ test("someone else's push on top of a running review steers it once the step com
       s.head = head;
       return reduceItem(db, { item: key(1), at: at(1), key: `head:${head}`, kind: "head-moved", head, own: false, pusher: "lee" }, {
         ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(starts), stopTasks: async () => {},
-        steerReviews: async (d, _item, ids, h) => { steered.push({ ids: [...ids], head: h, outside: !d.inTransaction() }); },
+        steerReviews: async (d, steers) => { for (const x of steers) steered.push({ ids: [...x.taskIds], head: x.head, outside: !d.inTransaction() }); },
       });
     };
     await run("h2", ["h1"]);
@@ -1199,7 +1211,7 @@ test("a hold of a queued PR wakes the merge pass, which takes it out of its car;
     };
     // The landed PR had no conflict resolutions and no car fixes.
     deps.resolutionBranches = async () => [];
-    deps.carFixesEnded = async () => [];
+    deps.carFixesOf = async () => ({ landed: [], any: false });
     const leaves = () => s.effects.filter((e) => e.kind === "leave-merge");
 
     await reduceItem(db, { item: key(1), at: at(1), key: "comment:h1", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "hold" }], text: "hold" }, deps);
@@ -1480,6 +1492,89 @@ const queuedFix = (o: Partial<Task> = {}): Task => ({
   outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null, ...o,
 });
 
+/** The task of a question on PR 7, which a runner answers. */
+const chatOf = (o: Partial<Task> = {}): Task => ({ ...queuedFix(), id: 51, kind: "do", scope: "read-only", pushes: false, instruction: "why?", trigger: {}, requestedBy: MIRA, state: "running", ...o });
+
+/** PR 7 in merge car 3 with the real next(); `call.live` says whether its landing's merge call still runs. */
+function ridingWorld(ci: Partial<PrFacts["ci"]>) {
+  const inCar = { kind: "ci", ref: "batch:3", since: T0, detail: { head: "h1", running: 0, total: 0, batch: 3 } } as Wait;
+  const { s, deps } = world([rowOf(7, { state: "waiting", goal: "merge", approved: MIRA, started: MIRA, acceptedHead: "h1", wait: inCar, mergeQueued: { head: "h1", at: T0 } })], next);
+  const call = { live: true };
+  const base = deps.loadFacts!;
+  deps.loadFacts = async (db, item, now, d) => {
+    const f = await base(db, item, now, d);
+    if (!f) return null;
+    const facts = prFactsOf({ row: f.row, live: f.live, now });
+    return {
+      ...facts, ci: { ...facts.ci, ...ci }, review: { ...facts.review, finalCovered: true },
+      merge: { ...facts.merge, batch: { id: 3, ref: "car-3", head: "h1" }, inFlight: f.row.mergeStarted && call.live ? { head: "h1", since: T0 } : null },
+    };
+  };
+  deps.applyCommands = (r, commands, by) => {
+    const parked = commands.some((c) => c.word === "hold") ? { kind: "hold" as const, by: by.login, at: by.at } : null;
+    return { row: { ...r, parked }, tasks: [], effects: [], cancel: [], queuedBehind: null, line: "applied" };
+  };
+  return { s, deps, call, stored: () => s.rows.get(itemId(key(7)))! };
+}
+
+test("a landing that did not go through leaves a PR in its car beside a running question or its own pending CI; a hold during it does not", async () => {
+  const db = await testDb();
+  try {
+    const started = { kind: "merge-started" as const, item: key(7), head: "h1", call: { by: "batch" as const, batch: 3 } };
+    const refused = { kind: "refused" as const, item: key(7), head: "h1", reason: "HTTP 502", canClear: true, batch: 3 };
+    const send = async (w: ReturnType<typeof ridingWorld>, min: number, event: typeof started | typeof refused) => await reduceItem(db, { item: key(7), at: at(min), kind: "merge-event", event }, w.deps);
+    const command = async (w: ReturnType<typeof ridingWorld>, min: number, word: "hold" | "resume") =>
+      await reduceItem(db, { item: key(7), at: at(min), key: `comment:${min}`, kind: "command", by: { ...MIRA, at: at(min) }, commands: [{ word } as Command], text: word }, w.deps);
+    const pending = { state: "pending" as const, running: 2 };
+    for (const why of ["a question runs", "its own CI is pending"] as const) {
+      const w = ridingWorld(why === "a question runs" ? {} : pending);
+      if (why === "a question runs") w.s.tasks.set(51, chatOf());
+
+      assert.equal((await send(w, 1, started)).after, "working", why);
+      await send(w, 2, refused);
+      assert.deepEqual([w.stored().state, w.stored().mergeQueued?.head], ["waiting", "h1"], `${why}: GitHub refused the push`);
+
+      await send(w, 3, started);
+      w.call.live = false;
+      await recheckItem(db, key(7), at(4), "recheck", { deps: w.deps });
+      assert.equal(w.stored().mergeQueued?.head, "h1", `${why}: the call was lost`);
+      assert.equal(w.s.effects.filter((e) => e.kind === "leave-merge").length, 0, `${why}: nothing takes it out of its car`);
+    }
+
+    const w = ridingWorld(pending);
+    await send(w, 1, started);
+    await command(w, 2, "hold");
+    await send(w, 3, refused);
+    assert.deepEqual([w.stored().state, w.stored().mergeQueued], ["parked", null], "a hold during the call takes it out");
+    await command(w, 4, "resume");
+    assert.equal(w.stored().mergeQueued, null, "and once resumed it waits for its own CI");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a question a runner answers when the PR lands or closes is answered; other live work ends", async () => {
+  const db = await testDb();
+  try {
+    for (const how of ["merged", "closed"] as const) {
+      const { s, deps } = world([rowOf(7, { state: "working", goal: "merge", approved: MIRA, started: MIRA, acceptedHead: "h1" })], () => ({ type: "done", state: how, why: how }));
+      Object.assign(deps, { resolutionBranches: async () => [], carFixesOf: async () => ({ landed: [], any: false }), stopTasks: async () => {} } satisfies Partial<ReduceDeps>);
+      s.tasks.set(51, chatOf());
+      s.tasks.set(52, chatOf({ id: 52, state: "queued" }));
+      s.tasks.set(53, chatOf({ id: 53, kind: "review", scope: "full" }));
+      await reduceItem(db, how === "merged" ? { item: key(7), at: at(1), key: "merged:7", kind: how, sha: "m1", by: null } : { item: key(7), at: at(1), key: "closed:7", kind: how, by: null }, deps);
+      assert.deepEqual([51, 52, 53].map((id) => s.tasks.get(id)!.state), ["running", "cancelled", "cancelled"], how);
+
+      s.runs.set(9, { id: 9, taskId: 51, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(0), endedAt: at(2), end: { end: "outcome", outcome: "replied", result: { summary: "answered", reply: "Because." } }, gate: [], turns: 1, cost: 0, transcript: null });
+      const r = await reduceItem(db, { item: key(7), at: at(2), kind: "run-ended", taskId: 51, runId: 9 }, deps);
+      assert.equal(r.after, how);
+      assert.ok(s.effects.some((e) => e.kind === "comment" && e.body === "Because."), `${how}: the answer is posted`);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 test("a woken wait's narrow check agrees with next() over the full facts while it holds and once it ends", () => {
   // item: an issue's open implementation PR, then merged; a blocker that is open, then landed.
   const impl = (state: "open" | "merged") => issueFactsOf({ implementationPr: { number: 2, state } });
@@ -1496,7 +1591,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const sick = { ...env, health: { state: "fail", text: "down", since: T0 } } as EnvRecord;
   const queued = queuedFix();
   const pooled = (pods: PodFacts) => prFactsOf({ pods, live: liveOf([queued]) });
-  const holdsOf = { live: [queued], pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} };
+  const holdsOf = { live: [queued], pipelineOn: true, gates: ON_GATES, trips: new Set<string>(), tries: {} };
   const full = podsOf([env], { active: 2 });
   assert.equal(agrees(pooled(full), pooled(full), { kind: "pod", pods: full, ...holdsOf }), true);
   const free = podsOf([env], { active: 0 });
@@ -1507,7 +1602,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const autoPod = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
   const podOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, pods: full, live: liveOf([queued]), ...o });
   assert.equal(agrees(podOf({}), podOf({}), { kind: "pod", pods: full, ...holdsOf }), true);
-  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
+  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, gates: ON_GATES, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
   assert.equal(agrees(podOf({}), podOff, { kind: "pod", pods: full, ...holdsOf, pipelineOn: false }), false);
   const layerFailed = { [triesKey(queued)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
   assert.equal(agrees(podOf({}), podOf({ tries: layerFailed, infra: { runner: T0 } }), { kind: "pod", pods: full, ...holdsOf, tries: layerFailed }), false);
@@ -1533,7 +1628,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const routed = (r: RunnerRow) => {
     const base = prFactsOf({ live: liveOf([fix]) });
     const f = { ...base, ...itemRoutes(aheadOf(r), base.row, base.live, { quiet: false, redMain: false }) };
-    return { f, state: { kind: "runner" as const, live: [fix], ahead: aheadOf(r), quiet: false, redBranch: false, pods: base.pods, pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} } };
+    return { f, state: { kind: "runner" as const, live: [fix], ahead: aheadOf(r), quiet: false, redBranch: false, pods: base.pods, pipelineOn: true, gates: ON_GATES, trips: new Set<string>(), tries: {} } };
   };
   const busy = routed(runnerRow({ slots: 2, leased: 1 })), idle = routed(runnerRow());
   assert.equal(agrees(busy.f, busy.f, busy.state), true);
@@ -1551,14 +1646,14 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   for (const pods of [noSlot, noEnvironment]) assert.equal(agrees(busy.f, { ...busy.f, pods }, { ...busy.state, pods }), false);
   const autoRow = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
   const autoBusy = { ...busy.f, row: autoRow, ...itemRoutes(aheadOf(runnerRow({ slots: 2, leased: 1 })), autoRow, busy.f.live, { quiet: false, redMain: false }) };
-  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) };
+  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, gates: ON_GATES, pipelineOn: false, trips: new Set(), mergeLimit: null }) };
   assert.equal(agrees(autoBusy, autoBusy, busy.state), true);
   assert.equal(agrees(autoBusy, switchedOff, { ...busy.state, pipelineOn: false }), false);
   const failedLayer = { [triesKey(fix)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
   assert.equal(agrees(busy.f, { ...busy.f, tries: failedLayer, infra: { runner: T0 } }, { ...busy.state, tries: failedLayer }), false);
 
   // infra: the layer's check fails, then passes; a backoff with no stored check before its time, then after it.
-  const holds = { live: [fix], pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} };
+  const holds = { live: [fix], pipelineOn: true, gates: ON_GATES, trips: new Set<string>(), tries: {} };
   const failed = (o: Partial<PrFacts>) => prFactsOf({ live: liveOf([fix]), ...o });
   assert.equal(agrees(failed({ infra: { runner: T0 } }), failed({ infra: { runner: T0 } }), { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds }), true);
   assert.equal(agrees(failed({ infra: { runner: T0 } }), failed({}), { kind: "infra", healthy: true, checked: false, releasedAt: null, ...holds }), false);
@@ -1575,7 +1670,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   assert.equal(agrees(misconfigured, fixedPool, checkFails), false);
   // A pause that comes on while the layer still fails ends the infra wait of an automatic task.
   const infraOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, live: liveOf([fix]), infra: { runner: T0 }, ...o });
-  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
+  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, gates: ON_GATES, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
   assert.equal(agrees(infraOf({}), infraOf({}), { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds }), true);
   assert.equal(agrees(infraOf({}), pausedOff, { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds, pipelineOn: false }), false);
   // A pod wait that names the hour's end holds before it, and not after it.
@@ -1586,12 +1681,12 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
 
   // paused: the repo's switch is off, then on.
   const auto = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
-  const pausedBy = (o: { repoOn: boolean }) => {
+  const pausedBy = (o: { gates: RepoGates }) => {
     const trips = new Set<string>();
-    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, repoOn: o.repoOn, pipelineOn: true, trips, mergeLimit: null }) });
-    return { f, state: { kind: "paused" as const, pipelineOn: true, repoOn: o.repoOn, trips, redBranch: false } };
+    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, gates: o.gates, pipelineOn: true, trips, mergeLimit: null }) });
+    return { f, state: { kind: "paused" as const, pipelineOn: true, gates: o.gates, trips, redBranch: false } };
   };
-  const off = pausedBy({ repoOn: false }), on = pausedBy({ repoOn: true });
+  const off = pausedBy({ gates: GATES_OFF }), on = pausedBy({ gates: ON_GATES });
   assert.equal(agrees(off.f, off.f, off.state), true);
   assert.equal(agrees(off.f, on.f, on.state), false);
 
@@ -1604,7 +1699,7 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
   const db = await connectDb(":memory:");
   try {
     const q = queryDb(db);
-    await q.run(q.k.insertInto("main.tracked_repos").values({ name: REPO, added_by: "op", added_at: T0, pipeline: 1 }));
+    await q.run(q.k.insertInto("main.tracked_repos").values({ name: REPO, added_by: "op", added_at: T0, pipeline: 1, fix_on: 1, merge_on: 1 }));
     await putRepos(db, { name: REPO, default_branch: "main" });
     const mirror = (n: number, kind: "issue" | "pr", state: string) => q.run(q.k.insertInto("main.items").values({
       repo: REPO, number: n, kind, state, title: `#${n}`, body: "", author: "lee", labels: "[]", assignees: "[]",
@@ -1653,6 +1748,45 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
   } finally {
     await db.close();
   }
+});
+
+test("a person's merge or take of a queued PR the automatic rule approved keeps the rule's checks and the PR's place; review and merge reviews it again", () => {
+  const mira = { login: "mira", at: at(5), via: "github" as const };
+  const ruled = rowOf(7, { state: "waiting", goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1", mergeQueued: { head: "h1", at: at(3) } });
+  const review = (id: number, scope: "final" | "full" | "pre-merge"): Task => ({
+    id, item: key(7), kind: "review", scope, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1", state: "done", outcome: "replied",
+    result: { summary: "Fine." }, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at(1), endedAt: at(2),
+  });
+  const tasks = [review(1, "full"), review(2, "final"), review(3, "pre-merge")];
+  const after = (commands: Command[], from = ruled) => {
+    const { row } = applyCommands(from, commands, mira, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+    return { row, next: next(prFactsOf({ row, review: reviewFacts(row, "h1", tasks, []) })) };
+  };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "take" }]] as Command[][]) {
+    const { row, next: n } = after(commands);
+    assert.deepEqual([row.started?.login, row.approved?.login, row.approved?.at], ["mira", "mira", at(5)], "the work and its approval are the person's");
+    assert.equal(n.type, "merge", `${commands[0]!.word}: ${JSON.stringify(n)}`);
+  }
+  const again = after([{ word: "merge", fullReview: true }]).next;
+  assert.ok(again.type === "start-task" && again.task.scope === "full", `a full review the person asks for runs: ${JSON.stringify(again)}`);
+  // AutoCraft's CI fix pushed h2 after the checks, and no review read it: the PR is not queued there.
+  const fixed: Task = { ...review(4, "final"), kind: "ci-fix", scope: null, pushes: true, outcome: "pushed", pushedHead: "h2", createdAt: at(3), endedAt: at(4) };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "take" }]] as Command[][]) {
+    const { row } = applyCommands({ ...ruled, mergeQueued: null }, commands, mira, { question: null, head: "h2", live: { pushing: null, readOnly: [] } });
+    const all = [...tasks, fixed];
+    const facts = prFactsOf({ row, review: reviewFacts(row, "h2", all, ownEdges([], all)) });
+    const n = next({ ...facts, github: { ...facts.github, head: "h2" }, ci: { ...facts.ci!, head: "h2" } });
+    assert.ok(n.type === "start-task" && n.task.kind === "review", `${commands[0]!.word} on an unchecked push: ${JSON.stringify(n)}`);
+  }
+  // A person's own finished review still counts for their merge, and for another person's.
+  for (const login of ["mira", "ann"]) {
+    const theirs = { login, at: T0, via: "github" as const };
+    const { row, next: n } = after([{ word: "merge", fullReview: false }], { ...ruled, goal: "review", started: theirs, approved: null, mergeQueued: null });
+    assert.deepEqual([row.started?.login, row.started?.at, n.type], [login, T0, "merge"], JSON.stringify(n));
+  }
+  // The rule's review alone, not approved for merge: the person's merge has the head checked.
+  const reviewed = after([{ word: "merge", fullReview: false }], { ...ruled, goal: "review", approved: null, mergeQueued: null }).next;
+  assert.ok(reviewed.type === "start-task" && reviewed.task.scope === "final", `a first approval has its final check: ${JSON.stringify(reviewed)}`);
 });
 
 test("a person's update beside an open question is queued plainly and starts with the question kept; the automatic rule's waits for the answer", async () => {

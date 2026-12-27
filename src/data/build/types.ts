@@ -13,7 +13,7 @@ import type { RefKey } from "../mirror/types.ts";
 export type Ref = RefKey;
 export type HiddenRepos = string[] & { visible?: string[] };
 /** Which rows a viewer may see: hidden repos are filtered out, and only staff read logs and patches. */
-export type ViewScope = { hiddenRepos: HiddenRepos; staff: boolean };
+export type ViewScope = { hiddenRepos: HiddenRepos; /** Repos whose private steps a reader without `staff` sees too. */ privateIn?: string[]; staff: boolean };
 /** A list of ids, or an id subquery from a module's `fragments.ts`. */
 export type IdSource = number[] | SelectQueryBuilder<any, any, { id: number }>;
 export type RefSource = KeySource;
@@ -33,6 +33,13 @@ export const WARM_STEP = "warm";
 export const BUILD_CHECK_STEP = "ci-build-test";
 /** The step of AutoCraft CI's build tasks (src/autoci): a repo's CI on a PR or default-branch head. */
 export const AUTOCRAFT_CI_STEP = "autocraft-ci";
+/** The merge train's check of a car's tip (src/train/car-check.ts). */
+export const CAR_CHECK_STEP = "car-check";
+/** The same check's look at the commit that the car stands on: what was wrong there already is not the car's. */
+export const CAR_BASE_STEP = "car-check-base";
+/** Behind all work that a person waits for, as the builds of pull requests are: the train goes on without the check. */
+export const CAR_PRIORITY = -5;
+export const CAR_STEPS: readonly string[] = [CAR_CHECK_STEP, CAR_BASE_STEP];
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */

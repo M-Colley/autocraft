@@ -3,7 +3,8 @@
 //
 // Who: a sender whose commands can run (a link made with a dashboard code and an operator or maintainer access row, links.ts
 // mayRunCommands; a viewer's commands are refused, so a viewer is handled here like anyone else) is left to the
-// @-commands and pings as in any channel (pings.ts). Every other person's new message in a review channel is handled here, and
+// @-commands and pings as in any channel (pings.ts); one admitted by GitHub write access is left to them only for a message that
+// names the bot or replies to it, and posts its own items here like anyone else. Every other person's new message in a review channel is handled here, and
 // review is the only thing it can start: no ping or command word is needed, the items it links or names (refs.ts parseRefs, public
 // tracked repos only: an item of a private repo reads as no item, so no reply tells which private repos are tracked) are each reviewed,
 // at most MENTION_MAX_ITEMS of them in a message. A message that names no item, or whose words read as another command (merge, fix-up, hold, a
@@ -39,7 +40,7 @@ import { audit } from "./audit.ts";
 import { addAudit } from "../data/control/index.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { MENTION_MAX_ITEMS } from "./limits.ts";
-import { loginOf, mayRunCommands } from "./links.ts";
+import { admittedByGithub, loginOf, mayRunCommands } from "./links.ts";
 import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, guildPerms } from "./perms.ts";
 import { parseRefs, withoutRefs, type ItemKey } from "./refs.ts";
 import { publicShown, replyRef, shownOf } from "./request-v2.ts";
@@ -48,6 +49,7 @@ import { trackedRepos } from "./store.ts";
 import { answerAndFollow, type ThreadRest } from "./threads.ts";
 import { restrictedRunnerRoom } from "../remote/restricted.ts";
 import { WindowLimits } from "./window-limit.ts";
+import { shownRef } from "../owners.ts";
 
 const THREAD_PERMS = CREATE_PUBLIC_THREADS | SEND_MESSAGES_IN_THREADS | READ_MESSAGE_HISTORY;
 const SEEN_MAX = 2000;
@@ -132,15 +134,17 @@ export class ReviewChannel {
 
   /**
    * The job that answers `m` in a review channel, or null when the channel is none or the sender's commands can run (the @-commands
-   * and pings then read it as in any channel). `m` is a person's new message. The job never throws past the caller's job runner.
+   * and pings then read it as in any channel; a sender admitted by GitHub write access is left to them only when `addressed`, the
+   * message names the bot or replies to it). `m` is a person's new message. The job never throws past the caller's job runner.
    */
-  async take(m: AtMessage & { author: { id: string } }): Promise<(() => Promise<void>) | null> {
+  async take(m: AtMessage & { author: { id: string } }, addressed: boolean): Promise<(() => Promise<void>) | null> {
     const { db, keys } = this.#d;
     const where = (await dc.loadReviewChannels(db, [m.channel_id])).get(m.channel_id);
     if (!where) return null;
     const userId = m.author.id;
     const login = await loginOf(db, keys, userId);
-    if (login && await mayRunCommands(db, keys, userId, login)) return null;
+    // A maintainer admitted by GitHub write access posts their own items here as anyone does: only a message addressed to the bot is a command.
+    if (login && await mayRunCommands(db, keys, userId, login) && (addressed || !(await admittedByGithub(db, login)))) return null;
     if (!this.#once(m.id)) return async () => {};
     return () => this.#serial(keys.hash("author", userId), () => this.#run(m, where, login));
   }
@@ -223,7 +227,7 @@ export class ReviewChannel {
       const counted = [...times, ...start.slice(own).map(() => now)];
       const at = max > 0 ? Math.ceil((Date.parse(counted[counted.length - max]!) + dc.REVIEW_WINDOW_MS) / 1000) : 0;
       for (const x of eligible.slice(room)) {
-        const ref = refOf(x.item);
+        const ref = shownRef(x.item.repo, x.item.number);
         refused(x.item, "limit", max > 0
           ? t("{ref}: you have started {count} of the {max} reviews allowed in 24 hours; the next is possible <t:{at}:R>.", { ref, count: counted.length, max, at })
           : t("{ref}: reviews are not started from review channels now; nothing ran.", { ref }));
@@ -256,7 +260,7 @@ export class ReviewChannel {
       const shownLines = await publicShown(db, shown);
       const many = items.length > 1;
       if (shown.items.length) {
-        for (const [i, s] of shown.items.entries()) lines.push({ item: s, line: shown.items.length === 1 && many && !shownLines[i]!.includes(`#${s.number}`) ? t("{ref}: {line}", { ref: refOf(s), line: shownLines[i]! }) : shownLines[i]! });
+        for (const [i, s] of shown.items.entries()) lines.push({ item: s, line: shown.items.length === 1 && many && !shownLines[i]!.includes(`#${s.number}`) ? t("{ref}: {line}", { ref: shownRef(s.repo, s.number), line: shownLines[i]! }) : shownLines[i]! });
       } else {
         lines.push(...shownLines.map((line) => ({ item: start[0]!.item, line })));
       }

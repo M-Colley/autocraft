@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { HiddenRepos } from "../control/types.ts";
+import type { SensitiveStored } from "../item/sensitive.ts";
 import type { DB } from "../../db/types.ts";
 import type { ItemShown } from "../../../web/src/api/types.ts";
 
@@ -19,7 +20,7 @@ type Pick2<K extends keyof ItemRowAll> = Pick<ItemRowAll, K>;
 export type ItemRef = Pick2<"repo" | "number" | "kind" | "state">;
 export type ItemLabels = ItemRef & Pick2<"url" | "labels">;
 export type ItemCard = ItemRef & Pick2<"title" | "url" | "author" | "author_type" | "labels" | "assignees" | "comments_count" | "is_draft" | "created_at" | "updated_at" | "closed_at" | "merged_at" | "merged_by" | "state_reason">;
-export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
+export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "created_at" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
 export type ItemText = ItemCard & Pick2<"body" | "author_id" | "author_association" | "additions" | "deletions" | "changed_files" | "closing_issues" | "text_refs" | "head_oid" | "embed_hash" | "class_hash" | "class_scheme">;
 /** Every column of `items` (no `fts`). */
 export type ItemFull = Omit<ItemRowAll, "jev_failed_hash">;
@@ -43,7 +44,8 @@ export type ItemFilter = {
 export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state" | "rerun_at" | "ci_started_at"> & { merge_state?: string | null; rerun_at?: string | null; ci_started_at?: string | null };
 /** A checks row whose `checks` text is null when the loader was asked to read it only for a failing PR and `overall` is not "failure". */
 export type PrChecksView = Omit<PrChecksRow, "checks"> & { checks: string | null };
-export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null };
+/** `sensitive`: what is stored of the PR's sensitive-content check (sensitive_answers), read in the same statement. */
+export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null; sensitive: SensitiveStored };
 export type OpenPrRow = { repo: string; number: number; author: string | null; closing_issues: string | null; text_refs: string | null; title?: string | null; body?: string | null };
 /**
  * PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those
@@ -80,7 +82,12 @@ export type DiffFactsKey = { ref: RefKey; head: string };
 export type RepoCiSignals = { known: boolean; noCi: boolean };
 
 export type RepoRow = Selectable<DB["repos"]>;
-export type RepoMeta = { name: string; owner: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
+/**
+ * A repo as GitHub answered for it: its current `owner` and `name`, and its id. `key` is the row a read by name asked about, when it
+ * was one (GitHub follows a rename or transfer and answers with the repo's current owner and name).
+ */
+export type RepoSeen = { key?: string; owner: string; name: string; github_id?: number | null };
+export type RepoMeta = RepoSeen & { visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
 export type SyncPlan = { repos: Map<string, RepoRow>; synced: Set<string>; broken: Set<string>; /** Every repo with a failure on record. */ failing: Set<string>; state: SyncState };
 
 /** The one `sync_state` row. */

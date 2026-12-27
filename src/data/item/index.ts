@@ -7,7 +7,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
 import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  AUTO_RULE, isTrustedActor, INFRA_RECHECK_MS, JUDGING_HOLD_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeLanded, type MergePaused, type MergeQueued, type MergeRiding,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -17,12 +17,14 @@ import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
+export { openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision, type OpenDecisions } from "./decisions.ts";
 export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type ExtraRead, type PartRead } from "./facts-context.ts";
 export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, itemsWithPending, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { loadSensitive, saveSensitive, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "./sensitive.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -49,7 +51,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; answers?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; merge_riding?: string | null; merge_landed?: string | null; review_asked_at?: string | null; answers?: string | null; auto_review?: string | null; ready_at?: string | null; outside_n?: number | string | null; outside_left?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -63,8 +65,10 @@ const by = (login: string | null, at: string | null, via: string | null, head?: 
 
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
+  // MergeStarted `stands` is kept beside the call, in the same column.
+  const { stands, ...call } = parse<{ stands?: number }>(r.merge_started_call, {});
   const started: MergeStarted | null = r.merge_started_head === null ? null
-    : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
+    : { head: r.merge_started_head, at: r.merge_started_at as string, call: (r.merge_started_call === null ? null : call) as MergeStarted["call"], ...(stands !== undefined ? { stands } : {}) };
   const wait = r.wait_kind === null ? null : ({
     kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
   } as Wait);
@@ -88,7 +92,9 @@ function itemRowOf(r: StateDbRow): ItemRow {
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
     requests: parse<TaskSpec[]>(r.requests, []),
     mergeQueued: queued,
-    mergePaused: parse<MergeQueued | null>(r.merge_paused ?? null, null),
+    mergePaused: parse<MergePaused | null>(r.merge_paused ?? null, null),
+    mergeRiding: parse<MergeRiding | null>(r.merge_riding ?? null, null),
+    mergeLanded: parse<MergeLanded | null>(r.merge_landed ?? null, null),
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
     updateFirst: parse<UpdateFirst | null>(r.update_first, null),
@@ -105,6 +111,10 @@ function itemRowOf(r: StateDbRow): ItemRow {
     headLeft: parse<HeadLeft | null>(r.head_left ?? null, null),
     reviewAskedAt: r.review_asked_at ?? null,
     answers: parse<KeptAnswer[] | null>(r.answers ?? null, null),
+    autoReview: parse<AutoReviewMark | null>(r.auto_review ?? null, null),
+    readyAt: r.ready_at ?? null,
+    ...(r.outside_n !== null && r.outside_n !== undefined && { outsideN: Number(r.outside_n) }),
+    ...(r.outside_left && { outsideLeft: parse<NonNullable<ItemRow["outsideLeft"]>>(r.outside_left, { why: "used-up", head: "", findings: [] }) }),
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -124,8 +134,10 @@ function stateCols(row: ItemRow) {
     // merge_mode and merge_held stay until their columns are dropped: every queued merge goes through the train.
     merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued ? "batch" : null, merge_queued_at: row.mergeQueued?.at ?? null,
     merge_paused: jsonOrNull(row.mergePaused ?? null),
+    merge_riding: jsonOrNull(row.mergeRiding ?? null),
+    merge_landed: jsonOrNull(row.mergeLanded ?? null),
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
-    merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
+    merge_started_call: row.mergeStarted ? json(row.mergeStarted.stands === undefined ? row.mergeStarted.call : { ...row.mergeStarted.call, stands: row.mergeStarted.stands }) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
     merge_held: null,
     update_first: jsonOrNull(row.updateFirst ?? null),
@@ -134,7 +146,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, answers: row.answers?.length ? json(row.answers) : null, updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, answers: row.answers?.length ? json(row.answers) : null, auto_review: jsonOrNull(row.autoReview ?? null), ready_at: row.readyAt ?? null, outside_n: row.outsideN ?? null, outside_left: jsonOrNull(row.outsideLeft ?? null), updated_at: row.updatedAt,
   };
 }
 
@@ -153,8 +165,18 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
+/** The repo's rows the merge train of src/train reads: those in the merge queue and those of its live entries. */
+export async function trainItemRows(db: Db, repo: string): Promise<ItemRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where((eb) => eb.or([
+    eb("merge_head", "is not", null),
+    eb("number", "in", eb.selectFrom("train_entries").select("pr").where("train_entries.repo", "=", repo).where("train_entries.state", "in", ["waiting", "riding"])),
+  ])));
+  return rows.map((r) => itemRowOf(r as StateDbRow));
+}
+
 /**
- * The repo's rows held out of the merge queue only by a merge pause or unread pins (merge_paused set, ItemRow.mergePaused), as each
+ * The repo's rows held out of the merge queue only by a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged (merge_paused set, ItemRow.mergePaused), as each
  * PR number with the head it was queued at: the merge pass keeps them in their cars.
  */
 export async function mergePausedRows(db: Db, repo: string): Promise<Map<number, string>> {
@@ -166,6 +188,18 @@ export async function mergePausedRows(db: Db, repo: string): Promise<Map<number,
     if (p) out.set(Number(r.number), p.head);
   }
   return out;
+}
+
+/**
+ * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, `judged`, those of
+ * them whose outside findings are being judged (ItemRow.mergePaused `judging`), and `riding`, the rows whose approved
+ * version rides in a car after a push (merge_riding set, ItemRow.mergeRiding), unordered. 1 statement.
+ */
+export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map<number, string>; judged: Set<number>; riding: ItemRow[] }> {
+  const q = queryDb(db);
+  const rows = (await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo)
+    .where((eb) => eb.or([eb("merge_paused", "is not", null), eb("merge_riding", "is not", null)])))).map((r) => itemRowOf(r as StateDbRow));
+  return { paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), judged: new Set(rows.flatMap((r) => (r.mergePaused?.judging ? [r.item.number] : []))), riding: rows.filter((r) => r.mergeRiding) };
 }
 
 /** The repos with rows in the merge queue (merge_head set, index item_state_queue). */
@@ -235,15 +269,16 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 
 /**
  * What lockItemRowApplied read with the row. `applied`: the keys of `eventKeys` applied to the item (eventApplied). With `live`,
- * also what decides whether facts read before the lock still hold: the item's live tasks as `<id>:<state>` in id order, and its
+ * also what decides whether facts read before the lock still hold: the item's live tasks (liveSignature), and its
  * open question's id (null: none).
  */
 export type LockedRow = { row: ItemRow | null; applied: ReadonlySet<string>; live?: string; question?: number | null };
 
 /**
- * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement; with `live`
- * (a step that reuses facts read before its lock), the item's live tasks and open question too (LockedRow). `applied` is empty
- * without keys, and when the item has no row (the caller reads it again once it made the row).
+ * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement, or two inside
+ * a write on Postgres (the lock, then the read); with `live` (a step that reuses facts read before its lock), the item's live
+ * tasks and open question too (LockedRow). `applied` is empty without keys, and when the item has no row (the caller reads it
+ * again once it made the row).
  */
 export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: readonly string[], o: { live?: boolean } = {}): Promise<LockedRow> {
   const q = queryDb(db);
@@ -253,17 +288,27 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
     .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
       .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
     .$if(o.live === true, (b) => b
-      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state", "t.session_id"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
         .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question")))
     .where("st.repo", "=", item.repo).where("st.number", "=", item.number);
-  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
+  const lock = db.dialect === "postgres" && !db.inTransaction("read");
+  // Inside a write the row is locked by a statement of its own first: a READ COMMITTED statement that waits for a row lock
+  // reads the locked row as it is after the wait, but its subqueries (the events, the live tasks, the question) as they were
+  // when it started. The read after the lock starts later and sees what the lock's holder committed (a task's session bind).
+  // Both are issued before either is awaited, so a pipelined write sends them in one message, in this order.
+  const locking = lock && db.inTransaction("write")
+    ? q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where("st.repo", "=", item.repo).where("st.number", "=", item.number).forUpdate("st"))
+    : null;
+  const reading = q.get(lock ? sel.forUpdate("st") : sel);
+  const [, got] = await Promise.all([locking, reading]);
+  const r = got as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
   if (!r) return { row: null, applied: new Set() };
   const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
   return {
     row: itemRowOf(r), applied,
-    ...(o.live ? { live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
+    ...(o.live ? { live: liveSignature(kx.parseJsonRows<LiveRow>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
   };
 }
 
@@ -282,7 +327,7 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
     const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
       .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
         .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
-      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state", "t.session_id"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
         .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question"))
@@ -291,8 +336,11 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
     // reads the locked row as it is after the wait, but its subqueries (the tasks, the question, the events) as they were when it
     // started. The read after the locks starts later and sees what the lock's holder committed.
     if (db.dialect === "postgres" && db.inTransaction("write")) {
-      await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
-        .orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+      const lock = q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
+        .orderBy("st.repo").orderBy("st.number").forUpdate("st");
+      // In a pipelined write both go in one message, the lock first.
+      if (q.defers()) await q.defer(lock);
+      else await q.all(lock);
     }
     const rows = (await q.all(sel)) as (StateDbRow & { applied: string | null; live: string | null; question: number | string | null })[];
     for (const r of rows) {
@@ -301,7 +349,7 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
       const own = wanted.get(id) ?? new Set<string>();
       out.set(id, {
         row, applied: new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key).filter((k) => own.has(k))),
-        live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live)), question: r.question === null ? null : Number(r.question),
+        live: liveSignature(kx.parseJsonRows<LiveRow>(r.live)), question: r.question === null ? null : Number(r.question),
       });
     }
   }
@@ -330,7 +378,7 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
     .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
   const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
     .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
-    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), ",", "t.id").as("s"))
+    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat(kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), kx.literal(":")), eb.fn.coalesce(eb.cast("t.session_id", "text"), eb.val(""))), ",", "t.id").as("s"))
       .whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number").where(kx.literalIn("t.state", ["queued", "running"])), eb.val("")), "=", eb.ref("v.live")))
     .where((eb: any) => eb(eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
       .where("qn.state", "=", "open").orderBy("qn.id").limit(1), "is not distinct from", eb.ref("v.qid")))
@@ -340,9 +388,16 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
   await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
 }
 
-/** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
-export const liveSignature = (tasks: readonly { id: number | string; state: string }[]): string =>
-  tasks.map((t) => ({ id: Number(t.id), state: t.state })).sort((a, b) => a.id - b.id).map((t) => `${t.id}:${t.state}`).join(",");
+/** A live task as the lock's statement reads it for LockedRow.live. */
+type LiveRow = { id: number | string; state: string; session_id: number | string | null };
+
+/**
+ * Live tasks as LockedRow.live gives them: `<id>:<state>:<session id or empty>` in id order. The session is in it because a
+ * task's session is bound outside the item's lock (bindTaskSession): facts read before the lock hold only while it is unchanged.
+ */
+export const liveSignature = (tasks: readonly (LiveRow | { id: number; state: string; sessionId: number | null })[]): string =>
+  tasks.map((t) => ({ id: Number(t.id), state: t.state, session: "sessionId" in t ? t.sessionId : t.session_id })).sort((a, b) => a.id - b.id)
+    .map((t) => `${t.id}:${t.state}:${t.session === null ? "" : Number(t.session)}`).join(",");
 
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
@@ -496,12 +551,13 @@ export async function runnerWaitRows(db: Db, refs: readonly string[]): Promise<I
   return [...itemRowsFrom(rows).values()];
 }
 
-/** Items in any of the states, ordered by repo and number; `after` continues a page after that item. */
-export async function itemsInStates(db: Db, states: readonly State[], o?: { repo?: string; after?: ItemKey; limit?: number }): Promise<ItemKey[]> {
+/** Items in any of the states (of one repo, or of `repos`), ordered by repo and number; `after` continues a page after that item. */
+export async function itemsInStates(db: Db, states: readonly State[], o?: { repo?: string; repos?: readonly string[]; after?: ItemKey; limit?: number }): Promise<ItemKey[]> {
   if (!states.length) return [];
   const q = queryDb(db);
   let sel = q.k.selectFrom("item_state").select(["repo", "number"]).where(kx.inList(db, "state", states));
   if (o?.repo !== undefined) sel = sel.where("repo", "=", o.repo);
+  if (o?.repos) sel = sel.where(kx.inList(db, "repo", [...o.repos]));
   const after = o?.after;
   if (after) sel = sel.where((eb) => eb.or([eb("repo", ">", after.repo), eb.and([eb("repo", "=", after.repo), eb("number", ">", after.number)])]));
   sel = sel.orderBy("repo").orderBy("number");
@@ -575,6 +631,21 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
       .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
       .whereRef("t.head_at_start", "=", "i.head_oid"));
     for (const r of rows) out.add(keyOf({ repo: r.repo as string, number: Number(r.number) }));
+  }
+  return out;
+}
+
+/**
+ * The PRs of `prs` a review of AutoCraft's own ever ended on, by `repo#number`, for the automatic review (src/item/auto-review.ts). One
+ * on its author's own restricted Task Runner decides nothing and does not count. 1 statement per chunk.
+ */
+export async function reviewedPrs(db: Db, prs: readonly ItemKey[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!prs.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
+    const rows = await q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0));
+    for (const r of rows) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
   }
   return out;
 }
@@ -698,7 +769,8 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at their `takeoverAt`
  * (the takeover's time, CORE_TIMERS "Review takeover"; with the detail's `proof`, the end of the infra backoff after which a
  * stopped proof runs again), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
- * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * CORE_TIMERS "CI report bound") and on a queued PR's unread content check at the detail's `until` (CORE_TIMERS "Content check hold"), and the
+ * end of the place a PR in no car keeps while other reviewers' findings on it are judged (ItemRow.mergePaused `judging`, CORE_TIMERS "Outside findings hold"), which waits or works. `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  * An infra wait with no end on a layer whose stored health check fails (core_health) takes no hourly mark: the layer's next
  * passing check re-checks it (`health-changed`). One statement reads every row it may return.
  */
@@ -707,8 +779,8 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
   const after = o?.after;
   const timedDue = (eb: kx.Eb) => eb.and([eb("wait_until", "is not", null), eb("wait_until", "<=", now), ...(after !== undefined ? [eb("wait_until", ">", after)] : [])]);
   const [rows, failing] = await Promise.all([
-    q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_since", "wait_until", "wait_detail"]).where("state", "=", "waiting")
-      .where((eb) => (after !== undefined ? eb.or([timedDue(eb), eb("wait_kind", "in", ["infra", "github", "ci"])]) : timedDue(eb)))
+    q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_since", "wait_until", "wait_detail", "merge_paused"]).where("state", "in", ["waiting", "working"])
+      .where((eb) => eb.or([timedDue(eb), eb("merge_paused", "is not", null), ...(after !== undefined ? [eb("wait_kind", "in", ["infra", "github", "ci"])] : [])]))
       .orderBy("wait_until").orderBy("repo").orderBy("number")),
     after !== undefined ? failingLayers(db) : Promise.resolve(new Set<string>()),
   ]);
@@ -717,6 +789,11 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
   // In the item step's `core-item` round (src/db/path-meter.ts): how long each wait has been due.
   noteUnits(0, { ages: timed.map((r) => nowMs - Date.parse(r.wait_until as string)).filter(Number.isFinite) });
   const out: ItemKey[] = timed.map((r) => ({ repo: r.repo, number: Number(r.number) }));
+  for (const r of rows) {
+    const judging = r.merge_paused === null ? undefined : parse<MergePaused | null>(r.merge_paused, null)?.judging;
+    const ends = judging === undefined ? NaN : Date.parse(judging) + JUDGING_HOLD_MS;
+    if (ends <= nowMs && (after === undefined || ends > Date.parse(after))) out.push({ repo: r.repo, number: Number(r.number) });
+  }
   if (after !== undefined) {
     const afterMs = Date.parse(after);
     const key = (r: { repo: string; number: number | string }) => ({ repo: r.repo, number: Number(r.number) });
@@ -739,8 +816,9 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
         if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;
       }
-      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`).
-      if ((detail.what === "ci-read" || detail.what === "mirror") && typeof detail.until === "string") {
+      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound, and an unread
+      // sensitive-content check of a queued PR, at its next read or the end of its hold (GithubWait `until`).
+      if ((detail.what === "ci-read" || detail.what === "mirror" || detail.what === "sensitive") && typeof detail.until === "string") {
         const at = Date.parse(detail.until);
         if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;
@@ -877,6 +955,16 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
     .where("id", "=", id).where("state", "=", "open"))).changes === 1);
 }
 
+/**
+ * Sets an open question's inbox (who it is shown to) when it is still open and its inbox is `from`, as stored: the compare keeps a
+ * reassignment that raced another from overwriting it. False when it did not move. Inside the caller's write (reassignDecision).
+ */
+export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[]): Promise<boolean> {
+  const q = queryDb(db);
+  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
+    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
+}
+
 /** Open questions whose inbox names the login, oldest first. */
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
   return (await openQuestionsForMany(db, [login])).get(login) ?? [];
@@ -984,9 +1072,9 @@ export const eventsAppliedQuery = (db: Db, keys: readonly { item: ItemKey; key: 
   queryDb(db).k.selectFrom("item_events").select(["repo", "number", "event_key"])
     .where(kx.tupleIn(db, ["repo", "number", "event_key"], keys.map((k) => [k.item.repo, k.item.number, k.key]), ["text", "bigint", "text"]));
 
-/** The applied events of eventsAppliedQuery's rows, as `<repo>#<n>:<event key>`. */
-export const eventsAppliedFrom = (rows: readonly unknown[]): Set<string> =>
-  new Set((rows as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
+/** The applied events of eventsAppliedQuery's rows, or of them as a column of another statement (JSON text), as `<repo>#<n>:<event key>`. */
+export const eventsAppliedFrom = (rows: unknown): Set<string> =>
+  new Set(((kx.columnRows(rows) ?? []) as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
 
 /** Which of `keys` were applied to their items (eventApplied over a set), as `<repo>#<n>:<event key>`: one statement per chunk. */
 export async function eventsApplied(db: Db, keys: readonly { item: ItemKey; key: string }[]): Promise<Set<string>> {
@@ -1042,13 +1130,16 @@ export async function saidByOf(db: Db, item: ItemKey, eventKey: string): Promise
 /**
  * Each person's latest command or answer on the items (item_events) that `counts` accepts, by item id and then lower-case login, at
  * the time the person sent it: the instructions a changes-requested review they gave before no longer holds against
- * (src/merge/changes-requested.ts).
+ * (src/merge/changes-requested.ts). `o.reviewed`: only of the items whose stored reviews hold a changes-requested one.
  */
-export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean): Promise<Map<string, Map<string, string>>> {
+export async function latestInstructions(db: Db, items: readonly ItemKey[], counts: (kind: string, data: Record<string, unknown> | null) => boolean, o: { reviewed?: boolean } = {}): Promise<Map<string, Map<string, string>>> {
   const out = new Map<string, Map<string, string>>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) instructionsFrom(await q.all(instructionsQuery(db, part)), counts, out);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    instructionsFrom(await q.all(instructionsQuery(db, part).$if(!!o.reviewed, (s) => s.where((eb) => eb.exists(eb.selectFrom("review_gates as g").select(eb.lit(1).as("one"))
+      .whereRef("g.repo", "=", "item_events.repo").whereRef("g.number", "=", "item_events.number").where("g.reviews", "like", '%"CHANGES_REQUESTED"%'))))), counts, out);
+  }
   return out;
 }
 
@@ -1070,6 +1161,65 @@ export function instructionsFrom(rows: readonly unknown[], counts: (kind: string
     if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
   }
   return out;
+}
+
+/** Whether a command asks for an issue's work from its text at that time: typed, or the option that takes the text as it is now. */
+const takesText = (c: Command): boolean => (c.word === "implement" || c.word === "plan" || c.word === "review") && c.issueText !== "kept";
+/** Whether a command starts an issue's plan or implementation. */
+const startsWork = (c: Command): boolean => c.word === "implement" || c.word === "plan" || c.word === "merge";
+/** Whether a question offers to implement the issue from the text its work had: an `implement` that answers it takes up that offer. */
+const offersKept = (q: Question): boolean =>
+  [...q.recommendation, ...q.options.flatMap((o) => o.commands)].some((c) => c.word === "implement" && c.issueText !== "now");
+
+/**
+ * The time whose text the issue's work reads: when a person wrote the newest `implement`, `plan` or `review` (also `review and
+ * ...`). Every other command and answer goes on with the work, so it keeps the time; so does an `implement` that takes up a
+ * question's offer (offersKept) and a command marked `kept`, but not the option that takes the issue's text as it is now (Command
+ * `issueText`). A yes to a proposal counts at the message the proposal read. With no such command, the first go-ahead a person gave
+ * for the work, or null, the text as filed, when AutoCraft started the work itself (By.via `auto`) or nobody did.
+ * `answered`: the task whose question that first go-ahead answered. 2 statements.
+ */
+export async function lastWorkCommandAt(db: Db, issue: ItemKey): Promise<{ at: string | null; answered: number | null }> {
+  const q = queryDb(db);
+  const [rows, questions] = await Promise.all([
+    q.all(q.k.selectFrom("item_events").select(["event_key", "kind", "data"]).where("repo", "=", issue.repo).where("number", "=", issue.number)
+      .where("kind", "in", ["command", "answer", "message", "proposal"]).orderBy("id")),
+    questionsOf(db, issue),
+  ]);
+  const wrote = new Map<string, string>();
+  let last: string | null = null, first: { at: string; answered: number | null } | null = null, automatic = false;
+  let proposal: { at: string; commands: Command[] } | null = null;
+  for (const r of rows) {
+    const e = parse<{ by?: By; commands?: Command[] | null; recommendation?: Command[]; questionId?: number } | null>(r.data, null);
+    const by = e?.by;
+    if (!e || !by?.at) continue;
+    const said = e.commands ?? [];
+    if (by.via === "auto") { automatic ||= said.some(startsWork); continue; }
+    if (by.login === AUTO_RULE || by.via === "red-main" || isTrustedActor(by.login)) continue;
+    const key = r.event_key ?? "";
+    if (r.kind === "message") { wrote.set(key, by.at); continue; }
+    // What a message read later ran is stamped when it was read: the person wrote it when they sent the message.
+    let at = (key.startsWith("read:") ? wrote.get(key.slice("read:".length)) : undefined) ?? by.at;
+    if (r.kind === "proposal") { proposal = { at, commands: e.recommendation ?? [] }; continue; }
+    const question = r.kind === "answer" ? questions.find((x) => x.id === e.questionId) : undefined;
+    const proposed = question?.cause.kind === "recommendation" && !!question.cause.proposal;
+    const keeps = !!question && !proposed && offersKept(question);
+    let takes = said.some((c) => takesText(c) && !(keeps && c.word === "implement" && !c.reviewFirst));
+    let starts = said.some(startsWork);
+    if (question && said.some((c) => c.word === "yes")) {
+      if (proposed && proposal) {
+        at = proposal.at;
+        takes ||= proposal.commands.some(takesText);
+        starts ||= proposal.commands.some(startsWork);
+      } else {
+        takes ||= question.recommendation.some((c) => "issueText" in c && c.issueText === "now");
+        starts ||= question.recommendation.some(startsWork);
+      }
+    }
+    if (takes && (last === null || Date.parse(at) > Date.parse(last))) last = at;
+    if (starts && (first === null || Date.parse(at) < Date.parse(first.at))) first = { at, answered: question && "taskId" in question.cause ? question.cause.taskId ?? null : null };
+  }
+  return last === null && !automatic && first ? first : { at: last, answered: null };
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

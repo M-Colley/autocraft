@@ -1,6 +1,6 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
-import { claimEffectIn, claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
+import { claimEffectIn, claimEffects, clearEffectError, dueEffects, insertEffects, isCappedFollowUp, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
 import { retryRows } from "../db/rows.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/item/index.ts";
@@ -8,13 +8,14 @@ import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import { guardReads, type GuardReads } from "../github/guard.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
-import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type EffectClaim, type HeldWrites, type WriteBudget } from "../github/write.ts";
+import { flushHeld, releaseHeld, RepoDisabledError, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type EffectClaim, type HeldWrites, type WriteBudget } from "../github/write.ts";
 import { comparedIssuesOf, FollowUpCapError, followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
 import { markChecksRerun } from "../data/mirror/index.ts";
 import { itemDomain } from "../db/domains.ts";
+import { githubReadOnly, isReadOnlyRefusal, READ_ONLY_REFUSAL } from "../github/read-only.ts";
 
 /**
  * What one outbox run shares with the writers it calls for one read of due rows (a round): those rows, and `memo`, which runs a
@@ -56,7 +57,7 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:items", () => loadItemRows(db, items))).get(itemId(ref)) ?? null
       : await one.itemRow(ref)),
     repoGate: async (repo) => (repos.includes(repo)
-      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, pipelineOn: false, mainFix: false }
+      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
   return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)), ...clock };
@@ -107,6 +108,9 @@ export async function enqueue(db: Db, effects: Effect[], at: string): Promise<nu
 /** How long a claimed effect is left to its worker before another run may send it again. */
 export const EFFECT_LEASE_MS = 10 * 60_000;
 
+/** Follow-ups under the daily cap one round of a run takes before it looks for other due effects again: each may ask a model about open issues. */
+export const FOLLOW_UPS_A_ROUND = 8;
+
 /** Effects of different items one run sends at the same time; an item's own effects go one after another, in order. */
 export const EFFECTS_AT_ONCE = 4;
 
@@ -130,8 +134,8 @@ type Tally = { /** The ids of the rows sent, kept while a run goes on for the `e
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
- * effects go out at the same time, each item's one after another in id order; an item whose older effect another run holds
- * waits for it (dueEffects). A write GitHub's budget or rate limit held back stays pending until the limit frees and counts no
+ * effects go out at the same time, each item's one after another in the order of dueEffects (id order, follow-ups under
+ * the daily cap last); an item whose older effect another run holds waits for it. A write GitHub's budget or rate limit held back stays pending until the limit frees and counts no
  * try. A thrown error is retried on the series; only the writer's explicit `retry: false` is final. A failure past the last
  * retry is an `effect-failed` history line; it never changes the item's state. After `budgetMs` it takes no new effect and
  * gives back the claims it did not send. `timeUp`, asked before each row after the run's first: once true, the run likewise
@@ -167,11 +171,11 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   try {
     while (!over()) {
       // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
-      const waiting = new Set<string>();
-      const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
-        if (had.has(r.id)) waiting.add(itemId(r.effect.item));
-        return !waiting.has(itemId(r.effect.item));
-      });
+      const page = await dueEffects(db, clock(), o?.limit ?? 50, { ...o?.kinds, had: [...had] });
+      // Follow-ups the daily cap counts come last on a page: they go only when nothing else is due, and few at a time, so an
+      // effect that comes due meanwhile waits for those few and not for all of them.
+      const first = page.filter((r) => !isCappedFollowUp(r.effect));
+      const due = first.length ? first : page.slice(0, FOLLOW_UPS_A_ROUND);
       if (!due.length) break;
       const t = Date.parse(clock());
       for (const r of due) waited.set(r.id, t - Date.parse(r.nextAt));
@@ -287,6 +291,9 @@ export const FOLLOW_UP_CAPPED_RESEND = "over the daily follow-up cap, after an e
  * have reached GitHub, the round's write budget, and the writes it made, whose audit rows are finished in the write that settles it.
  */
 async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, batch: OutboxBatch, out: Tally, claim?: EffectClaim): Promise<boolean> {
+  // The read-only mode (src/github/read-only.ts): a write to GitHub is not made, and the row fails once, with its history line,
+  // before the follow-up cap, a comparison or its writer runs; one queued before the mode was turned on included.
+  if (githubReadOnly() && writesGithub(row.effect)) return await sendHeld(db, row, now, refusedReadOnly, batch, out, { mayHaveSent: mayHaveSent(row), held: [], ...(claim && { claim }) });
   const capInWriter = send === sendEffect && !!writers["open-issue"] && row.effect.kind === "open-issue" && !!row.effect.file && !row.effect.regression;
   if (row.effect.kind === "open-issue" && !capInWriter) {
     const until = await followUpCapHold(db, row, now);
@@ -331,9 +338,17 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
       }
       return false;
     }
+    // AutoCraft was switched off for the repo since the row was read: no try counted, pending, and left out of the due rows
+    // (dueEffects) until the repo is switched on again.
+    if (e instanceof RepoDisabledError) {
+      await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt: now, error: e.message }));
+      return false;
+    }
+    // The read-only mode refused a write (it was turned on after sendOne looked): final, with no retry, below.
+    const refused = isReadOnlyRefusal(e);
     // GitHub's write budget or rate limit held it back: no try counted, pending until the limit frees, and the limit named
     // for the items whose next step waits on it (src/item/next.ts pacedHold).
-    const paced = pacedBy(e, Date.parse(now));
+    const paced = refused ? null : pacedBy(e, Date.parse(now));
     if (paced) {
       const nextAt = new Date(paced.until).toISOString();
       // A follow-up the cap held keeps the open issues it already compared, so a paced comment does not ask about them again.
@@ -346,7 +361,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
       }
       return false;
     }
-    outcome = { ok: false, error: e instanceof Error ? e.message : String(e), retry: true };
+    outcome = { ok: false, error: e instanceof Error ? e.message : String(e), retry: !refused };
   }
   if (!(await owns())) return false;
   // What a filed issue starts is done before the row settles: a send that stops in between is sent again, finds the issue
@@ -393,6 +408,15 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
   }
   return true;
 }
+
+/** Kinds that write nothing to GitHub: AutoCraft's own build, a Discord notice, the merge pass's wakes, a read. A reply writes to GitHub only `via` it. */
+const NOT_GITHUB: readonly EffectKind[] = ["build-check", "notify", "request-merge", "leave-merge", "outside-read"];
+
+/** Whether the effect's writer writes to GitHub, which the read-only mode refuses. */
+const writesGithub = (e: Effect): boolean => !NOT_GITHUB.includes(e.kind) && (e.kind !== "reply" || e.via === "github");
+
+/** The sender in the read-only mode of an effect that writes to GitHub: it fails for good, and its writer is not called. */
+const refusedReadOnly: EffectSender = async () => ({ ok: false, error: READ_ONLY_REFUSAL, retry: false });
 
 const wasPaced = (row: EffectRow): boolean => pacedResultOf(row.result) !== null;
 

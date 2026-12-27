@@ -20,6 +20,7 @@ import type { Route } from "../src/dash/types.ts";
 import { dbEnv } from "../src/db/open.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
 import * as kx from "../src/db/kx.ts";
 
@@ -173,6 +174,23 @@ describe("github app registration", () => {
     assert.ok(state, "the start page posts to GitHub with a state");
     assert.match(page, /&#34;active&#34;:false/);
     assert.match(page, /&#34;callback_urls&#34;:\[&#34;http:\/\/127\.0\.0\.1:\d+\/auth\/callback&#34;,&#34;http:\/\/127\.0\.0\.1:\d+\/discord\/github\/callback&#34;\]/);
+    // The manifest's permissions: the usual ones write; in the read-only mode every one only reads.
+    const permissions = (html: string): Record<string, string> => {
+      const json = /&#34;default_permissions&#34;:(\{[^}]*\})/.exec(html)?.[1];
+      assert.ok(json, "the start page posts the manifest's permissions");
+      return JSON.parse(json.replaceAll("&#34;", "\"")) as Record<string, string>;
+    };
+    const usual = permissions(page);
+    for (const p of ["contents", "pull_requests", "issues", "actions"]) assert.equal(usual[p], "write", p);
+    process.env.AUTOCRAFT_GITHUB_READ_ONLY = "1";
+    let readOnly: Record<string, string>;
+    try {
+      readOnly = permissions(await (await boss.post("/auth/github-app/start", { name: "AutoCraft", csrf: await boss.csrf() })).text());
+    } finally {
+      delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+    }
+    assert.deepEqual([...new Set(Object.values(readOnly))], ["read"]);
+    for (const p of ["metadata", "contents", "pull_requests", "issues", "actions", "checks"]) assert.equal(readOnly[p], "read", p);
 
     const done = await boss.req(`/auth/github-app/callback?code=good-code&state=${state}`);
     assert.equal(done.status, 303);
@@ -202,6 +220,7 @@ describe("github app registration", () => {
 
   test("app sign-in keeps the user's token sealed in user_tokens", async () => {
     await db.prepare("INSERT INTO settings (key, value) VALUES ('github_identity', 'app') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await putRepos(db, { name: "photocraft" });
     const env = { AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile, AUTOCRAFT_SECRETS_FILE: secretsFile };
     const s = await startServer({ config: loadConfig(env), db, provider: new FakeProvider(permsFile), routes: [] });
     closers.push(s.close);
@@ -283,10 +302,12 @@ describe("github app registration", () => {
     closers.push(s.close);
     const c = await signedIn("viewer1", s.url);
     const row = async () => (await db.get(db.k.selectFrom("user_tokens").select(["token_enc", "version"]).where("login", "=", "viewer1")))!;
-    const before = await row();
+    // The sign-in's token has run out; one refreshed from here on lasts.
     await new Promise((r) => setTimeout(r, 350));
+    provider.tokenTtlMs = 8 * 3_600_000;
+    const before = await row(), refreshes = provider.refreshes;
     await c.req("/api/test/can/photocraft");
-    assert.equal(provider.refreshes, 1);
+    assert.equal(provider.refreshes, refreshes + 1);
     const after = await row();
     assert.equal(after.version, before.version + 1);
     assert.notEqual(after.token_enc, before.token_enc);

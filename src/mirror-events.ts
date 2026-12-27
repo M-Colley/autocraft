@@ -11,6 +11,7 @@
 // item whose state or close reason changed sends it to the items that hold their work behind it (tellDependants), here and in
 // `emitLocal`. That link work runs once the write committed (relinkAfterMirror), after the write's events are applied: it reads
 // every open item and writes items outside the write's own.
+// A PR opened ready for review or marked ready gets its automatic review decided after the write (emitAutoReviewSoon).
 // The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
 // sent while core_v2 is off. `mirrorBefore` and `emitLocal` then read only the switch; `coreView`, called for every sync
 // write, still reads the core's rows and the pushes in one wave with it. Each event carries a key that names the change, so a
@@ -99,9 +100,9 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
 
 /**
  * In a sync write, after saveItems: the item events of what it changed (`saved`), stored with the write, and the links it moves,
- * found again once it committed. `core`: coreView, read before the write.
+ * found again once it committed. `core`: coreView, read before the write. `inOrder`: a background page's (emitOn).
  */
-export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView): Promise<void> {
+export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView, o: { inOrder?: boolean } = {}): Promise<void> {
   const side = (pick: "before" | "after"): Seen => {
     const items = new Map<string, ItemSeen>([...saved[pick]].map(([ref, r]) => [ref, seenOf(r)]));
     const comments = new Map<string, CommentSeen[]>([...saved.comments].map(([ref, c]) => [ref, pick === "before" ? c.before.map((id) => ({ id, author: null, at: null })) : c.after.map((x) => ({ id: x.id, author: x.author, at: x.created_at }))]));
@@ -109,7 +110,7 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
     for (const [ref, g] of saved.gates) if (g[pick]) opinions.set(ref, opinionsOf(g[pick]!));
     return { items, comments, opinions };
   };
-  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events));
+  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events, o));
 }
 
 /**
@@ -117,7 +118,11 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
  * the events were applied; a request a stopped process left is found by the relinks chore (drainRelinkRequests).
  */
 async function hand(db: Db, c: { events: ItemEvent[]; links: LinkChanges; at: string }, send: (events: ItemEvent[]) => Promise<void>): Promise<void> {
-  if (c.events.length) await send(c.events);
+  if (c.events.length) {
+    await send(c.events);
+    // A PR that became ready for review gets its automatic review decided once these events are applied (src/item/auto-review.ts).
+    await (await import("./item/auto-review.ts")).emitAutoReviewSoon(db, c.events);
+  }
   const links = await import("./deps/links.ts");
   if (links.noLinkChanges(c.links)) return;
   const ids = await addRelinkRequests(db, links.relinkRows(c.links, c.at));
@@ -154,12 +159,13 @@ function changes(keys: ItemKey[], before: MirrorBefore, after: Seen, core: CoreV
     if (reopened) add({ item, at, key: `reopened:${now.updatedAt ?? at}`, kind: "reopened" });
     if (now.kind === "pr" && now.head && was?.head !== now.head && was) {
       const own = (core.pushes.get(id) ?? []).some((p) => p.to === now.head);
-      // The mirror does not say who pushed: someone other than AutoCraft is taken to be the author.
-      add({ item, at, kind: "head-moved", head: now.head, own, pusher: own ? null : now.author });
+      // The mirror does not record who pushed: a move AutoCraft did not make names no one, since the author need not have made it.
+      add({ item, at, kind: "head-moved", head: now.head, own, pusher: null });
     }
     if (was && now.kind === "pr" && now.head) {
       if (now.base && was.base !== now.base) add({ item, at, key: `base:${now.base}:${now.head}`, kind: "base-changed", base: now.base });
-      if (was.draft !== now.draft) add({ item, at, key: `draft:${now.draft}:${now.head}`, kind: "draft-changed", draft: now.draft });
+      // A PR marked ready again at the same head is a new ready mark (ItemRow.readyAt): its key names the time it was seen.
+      if (was.draft !== now.draft) add({ item, at, key: now.draft ? `draft:true:${now.head}` : `draft:false:${now.head}:${at}`, kind: "draft-changed", draft: now.draft });
       if (was.mergeable !== now.mergeable) add({ item, at, key: `mergeable:${now.mergeable}:${now.head}`, kind: "mergeable-changed", mergeable: mergeableOf(now.mergeable) });
       if (was.ci !== now.ci) add({ item, at, key: `ci:${now.head}:${now.ci}`, kind: "checks-changed", head: now.head });
       // GitHub's review decision, which a review changes: an approval clears a merge refusal that only a review clears.
@@ -234,10 +240,10 @@ const mergeableOf = (m: string | null): "mergeable" | "conflicting" | "unknown" 
  * CONFLICTING when another lands changes only that) and the time of the read, so a reading that repeats an earlier one after
  * another came between (red, a rerun pending, red again) is a new event.
  */
-export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string; mergeable?: string | null; merge_state?: string | null; read_at: string }[]): Promise<void> {
-  if (!rows.length || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string; mergeable?: string | null; merge_state?: string | null; read_at: string }[], more: readonly ItemEvent[] = []): Promise<void> {
+  if (!(rows.length + more.length) || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
   const at = new Date().toISOString();
-  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}:${r.mergeable ?? ""}:${r.merge_state ?? ""}:${r.read_at}`, kind: "checks-changed", head: r.head_oid })));
+  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}:${r.mergeable ?? ""}:${r.merge_state ?? ""}:${r.read_at}`, kind: "checks-changed", head: r.head_oid })), ...more);
 }
 
 function hash(s: string): string {

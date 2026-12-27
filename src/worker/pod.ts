@@ -18,6 +18,7 @@
 //                 admits a new pod's IP a few seconds after the pod starts, and until then connections are refused
 //   warm-copy     fills a build pod's target from its node's warm version (src/worker/warm-copy.ts)
 // Warm phases read AUTOCRAFT_WARM_* (warmOptions below). The store layout is in src/warm/store-client.ts.
+import { REPO_FILE_RETRY_MS } from "../core/repo-file-retry.ts";
 import { createHash, type KeyObject } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -152,7 +153,7 @@ async function sourceStage(e: PodEnv): Promise<number> {
   } catch (err) {
     return fail(`source: the task file is missing (${(err as Error).message})`);
   }
-  const slugOf = slugIn(t.owners);
+  const slugOf = slugIn(t);
   const src = join(e.work, "src");
   for (const d of [src, join(e.work, "target"), join(e.work, "cache", "cargo"), join(e.work, "ext"), join(e.work, "scratch"), ...t.steps.map((_, i) => join(e.work, "out", String(i)))]) {
     mkdirSync(d, { recursive: true });
@@ -178,7 +179,7 @@ async function sourceStage(e: PodEnv): Promise<number> {
   const config = gateConfigOf(t.gateConfig);
   const out = { ok: true, env: {} as Record<string, string>, mounts: [] as { sub: string; target: string }[], packages: [] as string[], checkouts: checkoutRefs(null, config.checkouts), cacheVersion: null as string | null, warmCommand: null as string | null, cargoLock: cargoLockOf(src) };
   try {
-    const gate = t.baseSha ? await resolveGate(t.repo, t.baseSha, slugOf, config, e.fetchImpl) : null;
+    const gate = t.baseSha ? await resolveGate(t.repo, t.baseSha, slugOf, config, e.fetchImpl, REPO_FILE_RETRY_MS) : null;
     if (!t.baseSha || !gate) e.log(`${!t.baseSha ? "no base commit for this task" : config.workflow === null ? "no gate workflow is configured" : "no CI gate for this repo at the base commit"}; the steps run in the toolchain image as it is`);
     else {
       const g = await gateInputs(e.work, gate, { slugOf, gate: config, fetchImpl: e.fetchImpl, log: e.log });

@@ -1,14 +1,16 @@
 -- Mirror tables: written only by `autocraft-server sync`, overwritten from GitHub.
 
 CREATE TABLE IF NOT EXISTS repos (
-  name TEXT PRIMARY KEY,              -- "photocraft"; unique across owners
+  name TEXT PRIMARY KEY,              -- the key: "photocraft", or "acme+photocraft" beside another owner's (newKeys)
   owner TEXT NOT NULL,                -- GitHub org or user; every row names one
   visibility TEXT,
   default_branch TEXT,
   open_prs INTEGER,
   open_issues INTEGER,
   synced_at TEXT,                     -- ISO time of the last finished sync
-  high_water TEXT                     -- max updatedAt seen; incremental syncs stop below it
+  high_water TEXT,                    -- max updatedAt seen; incremental syncs stop below it
+  github_id INTEGER,                  -- GitHub's databaseId: the repo's identity across renames and transfers; NULL until a sync reads it
+  gh_name TEXT                        -- the repo's current name on GitHub; NULL when it is `name`
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -239,6 +241,13 @@ CREATE TABLE IF NOT EXISTS access (
   github_id INTEGER                   -- numeric GitHub user id, bound at the first sign-in; later sign-ins must match
 );
 
+-- Logins an operator removed from the access list. GitHub write access does not add them again, nor their GitHub account under
+-- another login; an operator's add ends the block.
+CREATE TABLE IF NOT EXISTS access_blocks (
+  login TEXT PRIMARY KEY COLLATE NOCASE,
+  by TEXT NOT NULL, at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id_hash TEXT PRIMARY KEY,           -- sha256 of the cookie value
   login TEXT NOT NULL COLLATE NOCASE,
@@ -433,7 +442,7 @@ CREATE TABLE IF NOT EXISTS discord_events (
 );
 CREATE INDEX IF NOT EXISTS discord_events_at ON discord_events (at);
 -- Public repos of any owner the Discord issue bot files into without tracking them: no sync, no pipeline, no search.
--- A name here is never a tracked repo or a `repos` row of another owner (repo names are unique across owners).
+-- A name here is never a tracked repo's key: the bot's select names tracked repos by key and these by name.
 CREATE TABLE IF NOT EXISTS discord_filing_repos (
   name TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
@@ -725,6 +734,8 @@ CREATE TABLE IF NOT EXISTS review_gates (
   failures INTEGER NOT NULL DEFAULT 0, -- live reads that failed since the last success
   reviews TEXT,                       -- JSON: each writer's latest APPROVED or CHANGES_REQUESTED review ({login, state, at})
   failed_at TEXT,                     -- ISO time of the last failed live read
+  approver_failures INTEGER NOT NULL DEFAULT 0, -- failed reads in a row of the approver's write access at a landing, one per outage window
+  approver_failed_at TEXT,            -- ISO time of the last of them
   PRIMARY KEY (repo, number)
 );
 
@@ -1264,7 +1275,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   pvc TEXT,                           -- null once deleted (a parked volume past its keep time)
   node TEXT,                          -- where the volume lives (local-path pins it)
   limits TEXT NOT NULL DEFAULT '{}',  -- JSON WorkspaceLimits
-  checkpoint BLOB,                    -- `git diff --binary` against base_commit, at most 5 MiB
+  checkpoint BLOB,                    -- `git diff --binary` against base_commit, at most 32 MiB; gzipped when over 5 MiB, then at most 8 MiB
   checkpoint_at TEXT,
   last_call_at TEXT,
   next_call INTEGER NOT NULL DEFAULT 1, -- the next `ws run` call number
@@ -1285,9 +1296,31 @@ CREATE TABLE IF NOT EXISTS workspaces (
   warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
   fail_kind TEXT,                     -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
   toolchain TEXT NOT NULL DEFAULT 'rust-stable', -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
-  sched_score REAL                    -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), for the workspace launcher; NULL: not scored
+  sched_score REAL,                   -- while requested: the scheduler's score of the workspace's task (src/sched/score.ts), for the workspace launcher; NULL: not scored
+  kubelet_moves INTEGER NOT NULL DEFAULT 0 -- starts moved off a node whose kubelet the API server could not reach (src/build/workspace-launch.ts unreachableReseat)
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
+-- Kubelets the cluster's API server could not reach (src/build/lost-nodes.ts), by node name or kubelet address: when the current
+-- spell began and the last failure. Any process whose exec or log read failed so writes it; the runner places pods by it. Rows
+-- whose last failure is older than KUBELET_UNREACHABLE_MS are deleted on the next write.
+CREATE TABLE IF NOT EXISTS kubelet_unreachable (
+  key TEXT PRIMARY KEY,
+  since TEXT NOT NULL,
+  last_at TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- Commits AutoCraft made that GitHub does not have (src/build/clone-commit.ts): the merge commits workspaces are seeded at, the tips
+-- of merge train cars whose CI has not started, and implementations whose push failed. A process whose clone lacks one unpacks it
+-- from here. The runner deletes a row UNPUSHED_KEEP_MS after it was last kept, unless a live workspace has the commit as its base.
+CREATE TABLE IF NOT EXISTS unpushed_commits (
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  parents TEXT NOT NULL,              -- JSON: the commits the pack was made without; a clone gets them first
+  pack BLOB NOT NULL,                 -- a thin git pack of the commit and the objects `parents` do not have
+  bytes INTEGER NOT NULL,             -- the pack's size
+  kept_at TEXT NOT NULL,              -- when it was last made or asked to be kept
+  PRIMARY KEY (repo, sha)
+);
 
 -- The agent build share (src/build/agent-build-slots.ts): one row per build pod a heavy command of an agent workspace (owner
 -- `agent:<login>`) asks for, waiting in line or granted a slot. Deleted when the command ends, when it never got its pod, and
@@ -2145,7 +2178,7 @@ CREATE TABLE IF NOT EXISTS area_lists (
 );
 
 -- Revisions of the model prompts (src/data/prompts). scope 'base' is the instance-wide prompt; a repo name with prompt_id
--- 'repo.guidance' is that repo's guidance. A prompt without rows runs its code default (its implicit revision 1); the first
+-- 'repo.guidance' is that repo's guidance, 'repo.review' its review instructions. A prompt without rows runs its code default (its implicit revision 1); the first
 -- save writes revision 1 (kind release, follows 1) and revision 2 together. One row per prompt and scope is active.
 CREATE TABLE IF NOT EXISTS prompt_revisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2580,7 +2613,8 @@ CREATE TABLE IF NOT EXISTS stage_trips (
   reason TEXT NOT NULL,
   evidence TEXT NOT NULL,
   tripped_at TEXT NOT NULL,
-  cleared_at TEXT, cleared_by TEXT
+  cleared_at TEXT, cleared_by TEXT,
+  expires_at TEXT                     -- a manual break's end (src/data/control/trips.ts pullBreak); NULL until released
 );
 
 -- Item links: records that attach to a GitHub item. plan_history gets a row each time the planner (src/core/plan-cache.ts)
@@ -2862,6 +2896,26 @@ CREATE TABLE IF NOT EXISTS github_link_nudges (
   login TEXT PRIMARY KEY COLLATE NOCASE,
   at TEXT NOT NULL
 ) WITHOUT ROWID;
+-- People a repo's runners trust to send `review`, `investigate` and `fix-up` on its items from GitHub comments, with no AutoCraft
+-- login (src/data/access/trusted.ts). Matched by GitHub user id; `login` is the login when the entry was added. No dashboard access.
+CREATE TABLE IF NOT EXISTS repo_trusted_users (
+  repo TEXT NOT NULL,
+  github_id INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  added_by TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (repo, github_id)
+) WITHOUT ROWID;
+-- The level an operator lowered a person to on a repo (src/data/access/limits.ts): it caps what the person's GitHub permission gives
+-- them in AutoCraft, and counts for no operator. Kept when the login leaves the access list.
+CREATE TABLE IF NOT EXISTS repo_level_limits (
+  login TEXT NOT NULL COLLATE NOCASE,
+  repo TEXT NOT NULL,
+  level TEXT NOT NULL CHECK (level IN ('none', 'read')),
+  set_by TEXT NOT NULL,
+  set_at TEXT NOT NULL,
+  PRIMARY KEY (login, repo)
+) WITHOUT ROWID;
 
 -- Security deep scan (src/security). Private to operators and maintainers; never an input of the planner.
 -- security_scans.state: modeling | scanning | verifying | done | stopped | capped | failed (modeling includes waiting in the job queue).
@@ -3023,7 +3077,13 @@ CREATE TABLE IF NOT EXISTS discord_channels (
   panel_message TEXT,                 -- the bot's issue panel message in this channel (src/discord/panel.ts), edited in place on re-post
   viewable INTEGER NOT NULL DEFAULT 1, -- 0 when the bot lacks View Channel there (src/discord/perms.ts); the admin page omits such channels unless watched or a review channel
   review INTEGER NOT NULL DEFAULT 0,  -- 1: a review channel (src/discord/review-channel.ts): people without write access post their own items there to have them reviewed
-  runner INTEGER NOT NULL DEFAULT 0   -- 1: `/autocraft runner setup` and `connect` are allowed here (src/discord/runner-connect.ts)
+  runner INTEGER NOT NULL DEFAULT 0,  -- 1: `/autocraft runner setup` and `connect` are allowed here (src/discord/runner-connect.ts)
+  command INTEGER NOT NULL DEFAULT 0, -- 1: the operators' control panel is pinned here (src/discord/command-panel.ts)
+  command_message TEXT,               -- that panel's message id, edited in place
+  alerts INTEGER NOT NULL DEFAULT 0,  -- 1: the status board of health checks is kept here, and failures and recoveries are posted (src/discord/channel-alerts.ts)
+  alerts_message TEXT,                -- the status board's message id (channel-alerts.ts), edited in place; NULL until it is posted
+  forum INTEGER NOT NULL DEFAULT 0,   -- 1: a forum parent (type 15), which takes posts and no plain message, so it cannot be an alert channel
+  alerts_epoch INTEGER NOT NULL DEFAULT 0 -- counts the times the status board was switched off, so a pass sees an off and on within one interval
 );
 -- Channel categories (type 4), for ordering the admin list like Discord's sidebar.
 CREATE TABLE IF NOT EXISTS discord_categories (
@@ -3097,6 +3157,14 @@ CREATE TABLE IF NOT EXISTS discord_follow_posts (
   sealed TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL,
   PRIMARY KEY (target_hash, repo, number)
+) WITHOUT ROWID;
+-- The last state of each health check in an alert channel (src/discord/channel-alerts.ts): a row only while the check is not ok. A
+-- check that turns to fail is posted once, and its recovery once; the rows go when the channel is switched off. No message text.
+CREATE TABLE IF NOT EXISTS discord_channel_check_state (
+  channel_id TEXT NOT NULL,
+  check_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY (channel_id, check_id)
 ) WITHOUT ROWID;
 -- The one status message of each follow target (src/discord/results.ts): a line per followed item, edited in place as they change.
 -- `sealed` is the message id sealed with the target (keys.ts), `content_hash` a hash of what it shows, `at` its last post or edit. No
@@ -3568,8 +3636,8 @@ CREATE TABLE IF NOT EXISTS merge_repo_state (
   main_by TEXT,                       -- train (its own fast-forward) | outside (a push it did not make)
   main_at TEXT                        -- when main_sha was set
 ) WITHOUT ROWID;
--- Each repo's merge lane (src/data/merge/lanes.ts): when its next merge pass is due and who holds it. A merge job's workers claim
--- due lanes (FOR UPDATE SKIP LOCKED on Postgres), so repos pass side by side and none waits for another's pass.
+-- Each repo's merge lane (src/data/merge/lanes.ts): when its next merge pass is due and who holds it. A merge job claims
+-- one due lane (FOR UPDATE SKIP LOCKED on Postgres) and runs one pass, so repos pass side by side and none waits for another's.
 CREATE TABLE IF NOT EXISTS merge_lanes (
   repo TEXT PRIMARY KEY,
   due_at TEXT,                        -- when the next pass is due; null: asleep until a wake
@@ -3902,6 +3970,85 @@ CREATE TABLE IF NOT EXISTS task_run_stages (
   PRIMARY KEY (run_id, stage)
 );
 
+-- The outside findings fix tasks listed beside their own parts (src/task/outside.ts): open review threads and review bodies on the
+-- pull request by a person with write access or a listed app, read live when a task's first try starts. One row per finding of the item: task_id is the
+-- task that listed it last, so that task's later tries list the same ones under the same numbers. finding_id: GitHub's id of the
+-- thread or review; kind: thread | review; n: the part number that task gave it; text: what it says, as the session got it;
+-- access: why its author counted (write: confirmed write access; app: a listed app) and the read_at it was confirmed at
+-- (`write@<read_at>`); null, or another read_at, when this listing did not keep it.
+-- last_at: its newest comment when read. outcome, reason, lens and head (the head the fix-up ended at) are written when the run
+-- that settled it ends: fixed | not-changed | follow-up; planned when the fix-up's check found that outcome did not hold and
+-- planned it again. checked_at: when that check read it (it confirmed the outcome, or planned it). The latest outcome stays until
+-- a later fix-up settles the finding again. A count of the real ones (fixed, follow-up, planned) per repo and lens measures what
+-- AutoCraft's own review misses.
+CREATE TABLE IF NOT EXISTS outside_findings (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  finding_id TEXT NOT NULL,
+  task_id INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('thread', 'review')),
+  n INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  url TEXT,
+  path TEXT,
+  line INTEGER,
+  text TEXT NOT NULL,
+  last_at TEXT NOT NULL,
+  read_at TEXT NOT NULL,
+  outcome TEXT CHECK (outcome IN ('fixed', 'not-changed', 'follow-up', 'planned')),
+  reason TEXT,
+  lens TEXT,
+  head TEXT,
+  settled_at TEXT,
+  checked_at TEXT,
+  PRIMARY KEY (repo, number, finding_id)
+);
+CREATE INDEX IF NOT EXISTS outside_findings_task ON outside_findings(task_id);
+
+-- The fix tasks that listed their outside findings (src/task/outside.ts), with how many they listed (0 for none, or a read that
+-- failed): a task lists once, so a later try or a continuation of its session never adds a finding its session did not see.
+CREATE TABLE IF NOT EXISTS outside_listings (
+  task_id INTEGER PRIMARY KEY,
+  listed INTEGER NOT NULL,
+  read_at TEXT NOT NULL
+);
+
+-- The latest live reading of a pull request's open outside findings (src/task/outside.ts) that worked, and the failed reads since:
+-- written by a fix task's listing, the planner's outside-read effect and the merge train's landing.
+-- head: the head it was read at (the head of the first failed read while none worked); open: JSON [{id, at, kind, login, url,
+-- file?, line?}] of every open finding there, settled or not, NULL while no read worked; failed_head: the head of the latest failed
+-- read since; failures: reads in a row that failed at failed_head (0 after a success); failed_at: the last failed read.
+CREATE TABLE IF NOT EXISTS outside_reads (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  read_at TEXT,
+  open TEXT,
+  failed_head TEXT,
+  failures INTEGER NOT NULL DEFAULT 0,
+  failed_at TEXT,
+  PRIMARY KEY (repo, number)
+);
+
+-- The automatic merge rule's sensitive-content check of a pull request (src/core/sensitive-read.ts), one row per pull request: the newest
+-- answer, and the reads since that gave none. head, base: the head and the base branch the answer was read at; rules: the version of the
+-- check's rules it was read by (sensitiveRules); reasons: JSON string[], empty when the rule may merge the head; at: when it was read;
+-- all five NULL before the first answer. unread: JSON {head, base, diffs, others, error, since, at, retryAt, beside?, asks?} (src/data/item/sensitive.ts),
+-- NULL after an answer. barred: the heads whose answer had reasons, newest last, each followed by a space, kept while the row answers for
+-- another head, until an answer for the head has none: a merge car may still hold it after a push.
+CREATE TABLE IF NOT EXISTS sensitive_answers (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT,
+  base TEXT,
+  rules TEXT,
+  reasons TEXT,
+  at TEXT,
+  unread TEXT,
+  barred TEXT,
+  PRIMARY KEY (repo, number)
+);
+
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.
 CREATE TABLE IF NOT EXISTS item_sessions (
@@ -4164,3 +4311,135 @@ CREATE TABLE IF NOT EXISTS merge_odds (
   merged INTEGER NOT NULL,
   computed_at TEXT NOT NULL
 ) WITHOUT ROWID;
+
+-- The merge train of src/train (setting merge_engine): one row per repo, and the rows of its objects (src/train/types.ts), written by
+-- src/data/train/store.ts only. Times are ms since 1970.
+CREATE TABLE IF NOT EXISTS train_state (
+  repo TEXT PRIMARY KEY,
+  -- Goes up with every write. A write names the version it read; when that is not the stored one, this check refuses the whole write.
+  version INTEGER NOT NULL CHECK (version > 0),
+  format INTEGER NOT NULL,            -- code that knows only an older format leaves the repo alone
+  losses INTEGER NOT NULL DEFAULT 0,  -- bottom cars replaced since the last landing
+  seen_head TEXT,                     -- the default branch head last read
+  engine TEXT NOT NULL,               -- old | shadow | new: the engine the last pass ran
+  started_at INTEGER NOT NULL,        -- when the train last began to run the repo
+  checks TEXT,                        -- JSON src/train/expected.ts Expected: the checks a car must pass, as the last step read them
+  violation TEXT                      -- an invariant that did not hold: nothing lands in the repo until its engine is set again
+) WITHOUT ROWID;
+-- One approval of one pull request at one commit.
+CREATE TABLE IF NOT EXISTS train_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, -- also the order of admission
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  sha TEXT NOT NULL,
+  admitted_at INTEGER NOT NULL,
+  approved_by TEXT NOT NULL,
+  approved_at INTEGER NOT NULL,
+  approved_how TEXT NOT NULL,         -- person | rule
+  needs_pin TEXT,
+  state TEXT NOT NULL CHECK (state IN ('waiting', 'riding', 'landed', 'out')),
+  car_id TEXT,                        -- the car it rides in
+  last_car TEXT,                      -- the newest car that has it as a member, whatever its state
+  out_reason TEXT CHECK (out_reason IN ('held', 'closed', 'draft', 'changes requested', 'approval gone', 'base changed', 'superseded', 'conflict', 'culprit')),
+  out_evidence TEXT,
+  out_failure TEXT,                   -- JSON {sha, signature, source}: of a culprit
+  cleared TEXT NOT NULL DEFAULT '[]', -- JSON [signature]
+  ended_at INTEGER,
+  read TEXT,                          -- JSON PrRead: the last complete read of the pull request
+  CHECK ((state = 'riding') = (car_id IS NOT NULL)),
+  CHECK ((state = 'out') = (out_reason IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS train_entries_once ON train_entries(repo, pr, sha) WHERE state <> 'out';
+CREATE INDEX IF NOT EXISTS train_entries_pr ON train_entries(repo, pr, id);
+CREATE INDEX IF NOT EXISTS train_entries_state ON train_entries(state, repo);
+CREATE INDEX IF NOT EXISTS train_entries_car ON train_entries(repo, last_car);
+-- A fixed list of entries merged in order. Only state, end_cause and ended_at change.
+CREATE TABLE IF NOT EXISTS train_cars (
+  repo TEXT NOT NULL,
+  id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('train', 'probe')),
+  parent TEXT NOT NULL,               -- the car below when it was made; '' for none
+  members TEXT NOT NULL,              -- JSON [train_entries.id]
+  tip_sha TEXT NOT NULL,
+  tip_tree TEXT NOT NULL,
+  built_on TEXT NOT NULL,
+  sync_sha TEXT, sync_tree TEXT,
+  pin TEXT,
+  base_sha TEXT NOT NULL,
+  base_tree TEXT NOT NULL,
+  replaces TEXT,
+  created_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('testing', 'landing', 'landed', 'retired')),
+  end_cause TEXT CHECK (end_cause IN ('member out', 'car below replaced', 'split', 'conflict', 'probe read', 'switched off')),
+  ended_at INTEGER,
+  PRIMARY KEY (repo, id),
+  CHECK ((state = 'retired') = (end_cause IS NOT NULL))
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS train_cars_line ON train_cars(repo, parent) WHERE kind = 'train' AND state IN ('testing', 'landing');
+CREATE INDEX IF NOT EXISTS train_cars_state ON train_cars(repo, state);
+CREATE INDEX IF NOT EXISTS train_cars_tip ON train_cars(repo, tip_sha);
+-- What is known of one commit: a cache of GitHub.
+CREATE TABLE IF NOT EXISTS train_tips (
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  tree TEXT NOT NULL,
+  answers TEXT NOT NULL,              -- JSON {pull, checks, conflict, behind}
+  branch INTEGER NOT NULL DEFAULT 0,  -- 1: its car branch was pushed and is not deleted
+  PRIMARY KEY (repo, sha)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS train_tips_tree ON train_tips(repo, tree);
+CREATE INDEX IF NOT EXISTS train_tips_branch ON train_tips(repo) WHERE branch = 1;
+CREATE TABLE IF NOT EXISTS train_verdicts (
+  repo TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('model', 'elimination', 'probe', 'check')),
+  cause TEXT NOT NULL CHECK (cause IN ('entry', 'outside', 'unknown')),
+  entries TEXT NOT NULL,              -- JSON [train_entries.id]
+  confidence REAL NOT NULL,
+  reason TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (repo, sha, signature, source)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS train_verdicts_at ON train_verdicts(repo, at);
+-- Work of git, a sandbox or a model, by its content. A result never changes.
+CREATE TABLE IF NOT EXISTS train_jobs (
+  repo TEXT NOT NULL,
+  key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis', 'car check')),
+  input TEXT NOT NULL,
+  requested_at INTEGER NOT NULL,
+  result TEXT,
+  PRIMARY KEY (repo, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS train_jobs_at ON train_jobs(repo, requested_at);
+CREATE TABLE IF NOT EXISTS train_waits (
+  repo TEXT NOT NULL,
+  what TEXT NOT NULL,
+  first_at INTEGER NOT NULL,
+  tries INTEGER NOT NULL,
+  next_at INTEGER NOT NULL,
+  told_at INTEGER,
+  last TEXT,                          -- JSON {is, text}
+  PRIMARY KEY (repo, what)
+) WITHOUT ROWID;
+-- Comments (pr set) and notices to the maintainers, each sent once.
+CREATE TABLE IF NOT EXISTS train_outbox (
+  repo TEXT NOT NULL,
+  key TEXT NOT NULL,
+  pr INTEGER,
+  body TEXT NOT NULL,
+  made_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  PRIMARY KEY (repo, key)
+) WITHOUT ROWID;
+-- What a step tells the item core, written with the step. It leaves in the write that puts the events in the core's inbox, once the
+-- numbers of the cars the step made are known.
+CREATE TABLE IF NOT EXISTS train_told (
+  repo TEXT NOT NULL,
+  version INTEGER NOT NULL,           -- the version the step wrote on
+  body TEXT NOT NULL,                 -- JSON src/train/told.ts Told, with the time of the step
+  PRIMARY KEY (repo, version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS train_outbox_made ON train_outbox(repo, made_at);
+CREATE INDEX IF NOT EXISTS train_outbox_unsent ON train_outbox(repo) WHERE sent_at IS NULL;

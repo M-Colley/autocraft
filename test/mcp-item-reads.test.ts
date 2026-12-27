@@ -9,6 +9,7 @@ import { toBlob } from "../src/embed/store.ts";
 import { VectorIndex } from "../src/embed/vectors.ts";
 import { readAfter } from "../src/github/read-after.ts";
 import { trackRepo } from "../src/repos.ts";
+import { keyOf } from "../src/owners.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { itemRow } from "./data/mirror-fixture.ts";
@@ -16,8 +17,8 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-item-reads-")), "t.db"));
-await trackRepo(db, "op", "storytold/photocraft");
-await trackRepo(db, "op", "storytold/vaultcraft");
+await trackRepo(db, "op", "home-org/photocraft");
+await trackRepo(db, "op", "home-org/vaultcraft");
 await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "vaultcraft", visibility: "private" }]);
 const T = "2026-11-05T00:00:00Z";
 await db.write(async () => {
@@ -83,6 +84,17 @@ test("search_items rejects an unclosed quote before adding structured filters", 
     assert.match(result.text, /"query" has an unclosed double quote/);
   }
   assert.deepEqual(refs((await search({ query: 'label:"bug"', repo: filters.repo, since: filters.since })).items), ["photocraft#2"]);
+});
+
+test("a repo is written as owner/name, or bare for the home owner's; another owner's repo of the same name is refused", async () => {
+  for (const repo of ["home-org/photocraft", "photocraft"]) {
+    assert.deepEqual(refs((await search({ repo })).items), ["photocraft#1", "photocraft#2", "photocraft#3", "photocraft#5"], repo);
+    assert.equal(data((await call("read_item", { item: `${repo}#1` })).text).head, "a1", repo);
+  }
+  const other = await call("search_items", { repo: "other/photocraft" });
+  assert.equal(other.isError, true);
+  assert.match(other.text, /other\/photocraft is not a tracked repo/);
+  assert.equal((await call("read_item", { item: "other/photocraft#1" })).isError, true);
 });
 
 test("search_items with since pages through the recent items only, newest GitHub update first", async () => {
@@ -223,7 +235,7 @@ test("read_item with refresh asks again when the read under way at the call ends
       await db.run(db.k.deleteFrom("main.sync_requests"));
     });
   })();
-  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 2 })).text);
+  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 6 })).text);
   await drain;
   assert.equal(r.fresh, false);
   assert.equal(r.refreshQueued, true);
@@ -237,7 +249,7 @@ test("read_item queues no second read when the one it queued ends without a copy
     while (!(await requests()).length) await new Promise((r) => setTimeout(r, 50));
     await db.run(db.k.deleteFrom("main.sync_requests"));
   })();
-  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 2 });
+  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 30 });
   await drain;
   assert.equal(r.isError, true);
   assert.match(r.text, /finished without a copy/);
@@ -355,4 +367,33 @@ test("get_item gives a pull request's head, which command and run_skill take bac
   assert.equal(data(pr.text).head, "a1");
   const issue = await call("get_item", { item: "photocraft#3" });
   assert.equal(data(issue.text).head, null);
+});
+
+test("every item ref search_items, read_item and get_item give is one they take back: owner/name for another owner's repo, its allocated key's included", async () => {
+  await trackRepo(db, "op", "other-org/notecraft");
+  await trackRepo(db, "op", "other-org/photocraft");
+  const allocated = keyOf("other-org", "photocraft")!;
+  assert.notEqual(allocated, "photocraft");
+  await putRepos(db, [{ name: "notecraft", owner: "other-org", visibility: "public" }, { name: allocated, owner: "other-org", visibility: "public" }]);
+  await db.write(async () => {
+    await db.run(db.k.insertInto("main.items").values([
+      itemRow("notecraft", 7, { kind: "issue", author: "alice", updated_at: T, title: "Round trip one" }),
+      itemRow(allocated, 8, { kind: "pr", author: "alice", head_oid: "b2", updated_at: T, title: "Round trip two" }),
+    ] as never));
+    await db.run(db.k.insertInto("main.item_state").values([
+      { repo: "notecraft", number: 7, kind: "issue", state: "idle", updated_at: T },
+      { repo: allocated, number: 8, kind: "pr", state: "idle", updated_at: T },
+    ] as never));
+    await db.run(db.k.insertInto("main.item_reads").values([{ repo: "notecraft", number: 7, synced_at: T }, { repo: allocated, number: 8, synced_at: T }]));
+  });
+  const shown = refs((await search({ query: "Round trip" })).items);
+  assert.deepEqual(shown, ["other-org/notecraft#7", "other-org/photocraft#8"]);
+  for (const ref of shown) {
+    const read = await call("read_item", { item: ref });
+    assert.equal(read.isError, false, read.text);
+    assert.equal(data(read.text).item, ref);
+    const got = await call("get_item", { item: ref });
+    assert.equal(got.isError, false, got.text);
+    assert.equal(data(got.text).item, ref);
+  }
 });
