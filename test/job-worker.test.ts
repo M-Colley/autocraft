@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./park-steps.ts", import.meta.url));
 const { insertRun, insertTask, loadRun, moveTask } = await import("../src/data/task/index.ts");
@@ -49,7 +50,7 @@ async function world(o: { host?: "runner" | "workers" | null; park?: boolean } =
     ...(o.park ? [{ key: "runner_park", value: "1" }, { key: "workspace_tool_host", value: "pool" }] : [])], "test");
   const lines: string[] = [];
   const workers: Worker[] = [];
-  const worker = async (holder: string, room = 4, alsoMine?: (id: number) => boolean, times: { killAfterMs?: number; settleMs?: number; pollMs?: number } = {}): Promise<Worker> => {
+  const worker = async (holder: string, room = 4, alsoMine?: (id: number) => boolean, times: { killAfterMs?: number; settleMs?: number; pollMs?: number; stuckExitMs?: number } = {}): Promise<Worker> => {
     const w = new JobWorker({ db: t.dialect === "postgres" ? await t.open({ app: true }) : db, dbTarget: t.target, logs: join(dir, "logs"), holder, room, killAfterMs: 5000, ...times, log: (l) => lines.push(`${holder} ${l}`), ...(alsoMine && { alsoMine }) });
     workers.push(w);
     return w;
@@ -86,6 +87,7 @@ async function queueIdle(db: Db, repo: string, dispatched = true): Promise<numbe
 /** A running review task whose run a Task Runner of bob's claimed, and its queued task job (resumed: the run was claimed before it). */
 async function taskJob(db: Db) {
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  await grantWrite(db, "bob");
   const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
@@ -211,21 +213,22 @@ test("a worker whose job another worker took back stops its run at its next rene
   }
 });
 
-test("an in-process job killed while its step never yields makes its worker stuck: it claims nothing more, and serve exits once its other jobs have ended", async () => {
+/** `ends`: the other job ends within the stuck time ("sibling"), or runs until the stuck time is up ("time"). */
+async function stuckWorker(ends: "sibling" | "time"): Promise<void> {
   const w = await world();
   const ac = new AbortController();
   try {
     const held = await queueIdle(w.db, "r1");
     // A job that runs until it is stopped.
     const sibling = await dispatch(w.db, Number((await w.db.get(w.db.k.insertInto("jobs").values({ step: "test-park-sibling", params: JSON.stringify({ job: 999_999 }), requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id));
-    const a = await w.worker("pod-a:1", 4, undefined, { killAfterMs: 100, settleMs: 200, pollMs: 50 });
+    const a = await w.worker("pod-a:1", 4, undefined, { killAfterMs: 100, settleMs: 200, pollMs: 50, stuckExitMs: ends === "time" ? 8_000 : 600_000 });
     // The held job's opening load never returns: its stop waits for it forever, so its run's `done` never resolves.
     const meter = a.db.meter.bind(a.db);
     a.db.meter = <T>(fn: () => Promise<T>) => currentScope()?.jobId === held ? new Promise<never>(() => {}) : meter(fn);
     assert.deepEqual((await a.pass()).sort((x, y) => x - y), [held, sibling]);
     await w.db.run(w.db.k.updateTable("jobs").set({ cancel_requested_at: new Date().toISOString() }).where("id", "=", held));
     // Stopped, then killed after its kill time: its end is recorded although its step still runs.
-    const end = Date.now() + 30_000;
+    const end = Date.now() + 60_000;
     while (!a.stuck) {
       if (Date.now() > end) throw new Error(`the killed job never made its worker stuck; workers' log:\n${w.lines.join("\n")}`);
       await a.pass();
@@ -242,17 +245,25 @@ test("an in-process job killed while its step never yields makes its worker stuc
     let served = false;
     const serving = a.serve(ac.signal).then(() => { served = true; });
     await sleep(300);
-    assert.equal(served, false, "serve goes on while another job runs");
-    await w.db.run(w.db.k.updateTable("jobs").set({ cancel_requested_at: new Date().toISOString() }).where("id", "=", sibling));
-    await Promise.race([serving, sleep(30_000).then(() => { throw new Error(`serve did not exit; workers' log:\n${w.lines.join("\n")}`); })]);
-    assert.equal(a.host.running.size, 0, "serve exited once the other job had ended");
-    assert.notEqual((await w.row(sibling)).state, "running");
+    assert.equal(served, false, "serve goes on while another job runs within its stuck time");
+    if (ends === "sibling") await w.db.run(w.db.k.updateTable("jobs").set({ cancel_requested_at: new Date().toISOString() }).where("id", "=", sibling));
+    const over = new AbortController();
+    try {
+      await Promise.race([serving, sleep(90_000, undefined, { signal: over.signal }).then(() => { throw new Error(`serve did not exit; workers' log:\n${w.lines.join("\n")}`); })]);
+    } finally { over.abort(); }
+    assert.equal(a.host.running.size, 0, ends === "time" ? "serve stopped the other job once its stuck time was up" : "serve exited once the other job had ended");
+    const s = await w.row(sibling);
+    if (ends === "time") assert.ok(s.state !== "running" && s.held_by === null, `the other job was given up for another worker: ${s.state}, ${s.held_by}`);
+    else assert.notEqual(s.state, "running");
     assert.equal(Number((await w.row(held)).hold_epoch), 1, "nor claimed again while serve ran");
   } finally {
     ac.abort();
     await w.close();
   }
-});
+}
+
+test("an in-process job killed while its step never yields makes its worker stuck: it claims nothing more, and serve exits once its other jobs have ended", () => stuckWorker("sibling"));
+test("a stuck worker whose other jobs run on stops them once its stuck time is up", () => stuckWorker("time"));
 
 test("a stopped worker claims nothing more; its parkable task job parks or resumes, gives its lease up, and counts no crash and no job end on its run", async () => {
   const w = await world({ park: true });

@@ -31,6 +31,8 @@ export type TaskStep = {
   postgres?: boolean;
   /** A test runner that sets its concurrency from the pod's CPU request (Node test scripts), so build pods size it from its CPU-seconds. */
   cpuFromRequest?: boolean;
+  /** Uses CPU its node has free: build pods request the environment's cpuRequest for it, and limit it at BURST_FACTOR times that. */
+  cpuBurst?: boolean;
   /**
    * Consecutive offline steps with the same key run at the same time in build pods, and the next step starts when all of them
    * have ended; a runtime without pods runs them in order.
@@ -58,7 +60,9 @@ export type ClaimedTask = {
   sourceMaxBytes?: number;
   /** The setting `sourceMaxBytes` comes from (`source_max_mib` or `source_max_mib:<repo>`), which a refusal over it names; absent from an older coordinator. */
   sourceSetting?: string;
-  /** Every repo owner the server knows, by repo name: a worker has no database to look up the task's repo or the repos its CI gate reads. */
+  /** Every repo's `owner/name` on GitHub the server knows, by repo key: a worker has no database to look up the task's repo or the repos its CI gate reads. */
+  slugs?: Record<string, string>;
+  /** Every repo owner the server knows, by repo key: all an older server sends (owners.ts slugIn). */
   owners?: Record<string, string>;
   /** The instance's gate workflow and extra checkouts (ext-checkouts.ts); absent: no gate. */
   gateConfig?: GateConfig;

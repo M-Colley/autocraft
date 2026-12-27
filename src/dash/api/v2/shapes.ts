@@ -114,6 +114,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   breaks: { consumer: string; uses: number }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
+  /** The open decision's reassignment (ReassignShape); null when it has no open decision or the reader cannot see it. */
+  reassign: ReassignShape | null;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
   /** The items the duplicate check found to be duplicates of this one, the one kept as the main item first; empty when veiled. */
@@ -269,11 +271,11 @@ export type QueueCarShape = {
   openedAt: string; ciStartedAt: string | null;
   /** The checks on its tip, required ones first, then the others, optional ones last. */
   checks: QueueCheckShape[];
-  /** What it waits on now, from its phase and checks (never a stored note), and the same in English for the CLI and MCP. */
+  /** What it waits on now, from its phase, its checks and why the train does not land it, and the same in English for the CLI and MCP. */
   wait: CarWait; waitText: string;
   /** Its timeline, oldest first. A PR the viewer may not see is left out. */
   feed: CarFeedEntry[];
-  /** When it is expected to land (src/merge/landing.ts); null: it is red and does not land as it is. */
+  /** When it is expected to land (src/merge/landing.ts); null: it is red or held, and does not land as it is. */
   lands: CarLanding | null;
   /** Why it rides alone: its one PR was risky when it was packed; null: not so (or its PR is veiled). */
   alone: string | null;
@@ -290,9 +292,10 @@ export type QueueCheckShape = {
 /**
  * What the queued PRs in no car wait for before the next car starts: `now` (the next pass starts it), `quiet` (approvals still
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
- * the running cars does not pay yet), `slots` (every CI run in use).
+ * the running cars does not pay yet), `slots` (every CI run in use), `conflict` (a car ahead
+ * conflicts with the default branch and waits to be rebuilt).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red" | "publish"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
@@ -337,6 +340,16 @@ export type RequestReply = { result: RequestResult; /** The item's view after th
  * whose work waits for a Task Runner. `line` says what was cancelled; a refusal (work already running) is a 409 with its reason.
  */
 export type WithdrawReply = { line: string; item: ItemResponse | null };
+
+/** `POST /api/v2/items/:repo/:n/reassign`: the refusal or confirmation line, and the item's page after the move. */
+export type ReassignReply = { line: string; item: ItemResponse | null };
+
+/**
+ * An open decision's reassignment as the page shows it: `with` are the logins it is shown to now (its assignee), `candidates` the
+ * logins it may move to (write access, role above viewer), `mayReassign` whether the reader may move it (src/item/reassign.ts).
+ * Null when the item has no open decision or the reader cannot see it.
+ */
+export type ReassignShape = { with: string[]; candidates: string[]; mayReassign: boolean };
 
 /** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
 export type V2Enabled = { on: boolean };

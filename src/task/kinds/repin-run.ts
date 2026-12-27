@@ -1,7 +1,7 @@
 // The autorepin preset's run (design 7.1): no model. The harness finds the commit (autorepin.ts repinPin), sets every manifest's
 // pins on the upstream to it, rebuilds the lockfile in a build task with the merge train's lock step (src/merge/train/repin.ts),
 // and pushes the one repin commit through the gate, whose pin-only rule accepts it. A PR approved for merge whose pins on the
-// upstream are all commits on its default branch is left to its landing-queue car, which repins once for every member.
+// upstream are all commits on its default branch is left to its merge-train car, which repins once for every member.
 import type { Db } from "../../db/index.ts";
 import { addGateRecord } from "../../data/task/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
@@ -13,9 +13,9 @@ import { jobInput, locksOf, pinnedTree, pinsAt, readLockTask, REPIN_STEP, target
 import { READERS } from "../../deps/reader.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { repoToolchain } from "../../build/toolchain-choice.ts";
-import { awaitBuildTask, gateTaskOnce } from "../build-check.ts";
+import { awaitBuildTask, GateCannot, gateTaskOnce } from "../build-check.ts";
 import { commitDiff } from "../workspace.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { t } from "../../i18n/index.ts";
 import type { GateInput, RunEnd, Task, TaskRun } from "../contract.ts";
 import { gate, gateDeps } from "../gate.ts";
@@ -46,7 +46,7 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const reader = READERS.find((r) => r.repin)!;
     const git = new BatchGit(exec, fixupDir(), repo);
     await git.init();
-    if (!await git.fetchCommit(ownerOf(repo), repo, head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
+    if (!await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
     const paths = (await git.must(["ls-tree", "-r", "-z", "--name-only", head])).split("\0").filter((p) => reader.repin!.manifest(p));
     const pins = (await pinsAt(git, head, reader, new Set(paths))).filter((p) => p.repo === slug);
     const moves = pins.filter((p) => (p.how === "rev" && pinCommit(p) !== pin.commit) || (p.how === "branch" && pin.branch !== undefined && p.ref === pin.branch));
@@ -58,16 +58,16 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     // The car repins a PR approved for merge once, with every other member, when its pins are commits on the default branch.
     const row = await loadItemRow(db, task.item);
     if (row?.goal === "merge" && moves.every((p) => p.how === "rev") && await allOnBranch(pinDeps, pin.dep, pin.main, moves.map((p) => pinCommit(p)))) {
-      return reply(t("Nothing was repinned here: this pull request pins {up} at commits on its default branch, so its landing-queue car repins {up} once for all its pull requests, at the oldest {main} commit that holds every pin.", { up, main: pin.main }));
+      return reply(t("Nothing was repinned here: this pull request pins {up} at commits on its default branch, so its merge-train car repins {up} once for all its pull requests, at the oldest {main} commit that holds every pin.", { up, main: pin.main }));
     }
     const targets = [{ ...targetOf(reader, pin.dep.repo, slug, pin.commit, pins), ...(pin.branch && { branch: pin.branch }) }];
     const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
     if (!branch) throw new InfraError("github", `the default branch of ${repo} is not in the mirror yet`);
-    const root = await git.fetchMain(ownerOf(repo), repo, branch);
+    const root = await git.fetchMain(ownerOf(repo), ghNameOf(repo), branch);
     const job = await jobInput({ git, root, toolchain: (await repoToolchain(db, repo)).toolchain }, head, { targets });
     if ("why" in job) return failed(t("Nothing was repinned: {why}.", { why: job.why }));
     const locks = locksOf({ targets });
-    const id = await gateTaskOnce(db, { step: REPIN_STEP, repo, headSha: root, baseSha: root, requires: { os: "linux", toolchains: [job.toolchain] }, plan: job.steps, patch: job.patch },
+    const id = await gateTaskOnce(db, { step: REPIN_STEP, repo, number: task.item.number, headSha: root, baseSha: root, requires: { os: "linux", toolchains: [job.toolchain] }, plan: job.steps, patch: job.patch },
       async (n) => (await readLockTask(db, n, locks, log)).state === "passed");
     await awaitBuildTask(db, id);
     const lock = await readLockTask(db, id, locks, log);
@@ -89,6 +89,10 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const why = t("Nothing was pushed: the gate refused the repin at {step}: {problems}", { step: g.step, problems: g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ") });
     return { end: "outcome", outcome: "failed", why, result: { summary: why, reply: why }, ...(g.cannot && { cannot: g.cannot }) };
   } catch (e) {
+    if (e instanceof GateCannot) {
+      const why = t("Nothing was repinned: {why}.", { why: e.cannot.detail });
+      return { end: "outcome", outcome: "failed", why, result: { summary: why, reply: why }, cannot: e.cannot };
+    }
     return harnessError(e, task);
   }
 }

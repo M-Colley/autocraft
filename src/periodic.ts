@@ -17,6 +17,14 @@ import type { Db } from "./db/index.ts";
  * instead of after the lease expires. Interrupted work is simply run again by the next leader.
  */
 const STOP_GRACE_MS = 20_000;
+/**
+ * How long, once the lease is released, the database gets to close before the process exits. Until this process's connections
+ * close, a write it still has open (a round or the item core's background work past the grace) holds the write gate, and the
+ * standby's takeover waits for it with every other write of the install. Exiting ends those transactions; their work runs again.
+ */
+const CLOSE_WAIT_MS = 3_000;
+/** How long a process whose lanes failed has for its last writes and the lease's release: what stalled a lane may stall these too. */
+const FAILED_EXIT_MS = 30_000;
 
 const killGroup = (pid: number, signal: NodeJS.Signals): void => {
   try { process.kill(-pid, signal); } catch { /* already gone */ }
@@ -39,14 +47,15 @@ async function periodic(args: string[]): Promise<void> {
   if (lease.epoch) setFence({ role: "periodic", epoch: lease.epoch });
   const code = command.length ? await runCommand(command, lease.lost, ac.signal) : await runInProcess(db, lease.lost, ac.signal, backup);
   await lease.release();
-  await closeDb();
+  const closed = await Promise.race([closeDb().then(() => true), new Promise<false>((r) => setTimeout(() => r(false), CLOSE_WAIT_MS).unref())]);
+  if (!closed) console.log(`periodic: writes still open ${CLOSE_WAIT_MS / 1000} s after the lease was released; exiting without them`);
   process.exit(ac.signal.aborted ? 0 : code);
 }
 
 /**
  * The sync lanes in this process. A lost lease exits at once (the container restarts as a standby); a stop ends the lanes, whose
- * rounds in progress get STOP_GRACE_MS to finish. A failed round is logged by its lane and the lane goes on; only a fenced write
- * (or a failure to start the lanes) ends the process with 1, so its supervisor starts it again.
+ * rounds in progress get STOP_GRACE_MS to finish. A failed round is logged by its lane and the lane goes on; only a fenced write,
+ * a lane that is stuck (or a failure to start the lanes) ends the process with 1, so its supervisor starts it again.
  */
 async function runInProcess(db: Db, lost: AbortSignal, stop: AbortSignal, backup: boolean): Promise<number> {
   lost.addEventListener("abort", () => {
@@ -70,6 +79,7 @@ async function runInProcess(db: Db, lost: AbortSignal, stop: AbortSignal, backup
   } catch (e) {
     console.error(`periodic: ${(e as Error)?.stack ?? String(e)}`);
     code = 1;
+    setTimeout(() => process.exit(1), FAILED_EXIT_MS);
   }
   await paths?.stop();
   return code;

@@ -26,9 +26,8 @@ import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.t
 import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, tasksOf, triesAt, updateSession } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
+import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, lintNotRun } from "../src/task/build-check.ts";
 import { readLint } from "../src/task/lint/index.ts";
-import { InfraError } from "../src/effects/infra.ts";
 import { downloadAndExtract, SourceRefused, sourceFailure, TarError } from "../src/worker/tarball.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
@@ -120,7 +119,7 @@ test("a clean update needs no model and pushes a merge commit; a conflict or a l
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     await leased(db, "update", r.clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, r.git), recordGate: async () => {}, identity: async () => who };
@@ -184,7 +183,7 @@ test("an update whose gate waits for a queued build task parks its job and does 
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
     await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     await leased(db, "update", r.clean);
     const harnessRun = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
     const at = new Date().toISOString();
@@ -239,7 +238,7 @@ test("an update run merges the default head of its first execution again when it
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     await leased(db, "update", r.clean);
     const open = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
     const checked: GateInput[] = [], pushed: GateInput[] = [];
@@ -272,13 +271,13 @@ test("an update run merges the default head of its first execution again when it
     // A recorded head the branch no longer holds (a force-push took it off) gives way to the tip; a failed fetch of the branch is no such sign.
     const moved = await r.git.commitMerge(tree, [r.base], "rewritten\n", who);
     const branch = (at: string) => ({ fetchBase: async () => at, git: (args: string[]) => r.git.git(args) });
-    assert.equal(await defaultHeadOf(branch(tip), "storytold", "demo", "main", r.main), r.main, "a pin the branch holds is kept");
-    assert.equal(await defaultHeadOf(branch(moved), "storytold", "demo", "main", r.main), moved, "a pin the branch no longer holds gives way to the tip");
-    assert.equal(await defaultHeadOf(branch(tip), "storytold", "demo", "main"), tip, "with no pin the tip is merged");
-    await assert.rejects(defaultHeadOf({ ...branch(tip), fetchBase: async () => { throw new Error("network down"); } }, "storytold", "demo", "main", r.main), /network down/);
+    assert.equal(await defaultHeadOf(branch(tip), "home-org", "demo", "main", r.main), r.main, "a pin the branch holds is kept");
+    assert.equal(await defaultHeadOf(branch(moved), "home-org", "demo", "main", r.main), moved, "a pin the branch no longer holds gives way to the tip");
+    assert.equal(await defaultHeadOf(branch(tip), "home-org", "demo", "main"), tip, "with no pin the tip is merged");
+    await assert.rejects(defaultHeadOf({ ...branch(tip), fetchBase: async () => { throw new Error("network down"); } }, "home-org", "demo", "main", r.main), /network down/);
     const again = await insertRun(db, { taskId: 1, try: 2, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
     await pinMergedDefault(db, again.id, r.main);
-    await runUpdate(db, task("update", r.clean), (await loadRun(db, again.id))!, { ...deps, source: async (_d, _t, pin) => ({ ...r.side(r.clean), defaultHead: await defaultHeadOf(branch(moved), "storytold", "demo", "main", pin) }), gate: seams });
+    await runUpdate(db, task("update", r.clean), (await loadRun(db, again.id))!, { ...deps, source: async (_d, _t, pin) => ({ ...r.side(r.clean), defaultHead: await defaultHeadOf(branch(moved), "home-org", "demo", "main", pin) }), gate: seams });
     assert.equal((await loadRun(db, again.id))?.mergedDefault, moved, "after a fallback the run records the tip");
   } finally {
     await t.close();
@@ -293,7 +292,7 @@ test("a review takeover's update merges only a branch far behind the default bra
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     await leased(db, "update", r.clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, r.git), recordGate: async () => {}, identity: async () => who };
@@ -339,7 +338,7 @@ test("on a fork's branch, an update or conflict whose merge brings in workflow c
     const conflicting = await commit({ "a.txt": "uno\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
     const side = (head: string): MergeSide => ({ git, head, defaultBranch: "main", defaultHead: main });
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(clean);
     await leased(db, "update", clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, git), recordGate: async () => {}, identity: async () => who };
@@ -379,7 +378,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     const main = await commit({ "a.txt": "ONE\n", "b.txt": "x\n", [ci]: "v2\n" }, [base]);
     const head = await commit({ "a.txt": "one\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(head);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(head);
     // The session's edit of the merged tree: first b.txt, which the head has as the merge does; then a.txt, which the merge changed.
     const edits: Record<string, string>[] = [{ "b.txt": "z\n" }, { "a.txt": "ONE!\n" }];
     const seeds: Seed[] = [], gated: GateInput[] = [], prompts: string[] = [];
@@ -520,7 +519,7 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     const seeds: Seed[] = [];
     const resolutions = ["<<<<<<< ours\nuno\n=======\nONE\n>>>>>>> theirs\ntwo\nthree\n", "uno\ntwo\nthree\n"];
@@ -628,7 +627,7 @@ test("a conflict run a restart cut off after the default branch moved goes on in
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.conflicting);
     const s = restartSeams(r.git, root, { "a.txt": "uno\ntwo\nthree\n" });
     const spec = { item, kind: "conflict" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: r.conflicting };
     const created = await insertTask(db, spec, run.claimedAt);
@@ -678,7 +677,7 @@ test("a ci-fix run a restart cut off after the default branch moved goes on in i
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     const s = restartSeams(r.git, root, { "b.txt": "z\n" });
     const spec = { item, kind: "ci-fix" as const, scope: null, pushes: true, instruction: null, trigger: { failingChecks: ["test"] }, requestedBy: null, headAtStart: r.clean };
     const created = await insertTask(db, spec, run.claimedAt);
@@ -726,7 +725,7 @@ test("a clean merge the lint checks refuse runs the conflict session at the clea
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     await leased(db, "conflict", r.clean);
     const problem = "b.txt:1: TS2741: Property 'commandItems' is missing";
     const runLint = async (trigger: Task["trigger"], lintAnswers: boolean[]) => {
@@ -797,7 +796,7 @@ test("a conflict run whose local git command is killed at its time limit ends as
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     const killed: ExecResult = { code: 1, stdout: "", stderr: "", signal: "SIGTERM", ms: 300_000 };
     const turns: TurnRequest[] = [];
@@ -855,7 +854,7 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     const workspace: WorkspaceDeps = {
       async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
@@ -929,7 +928,7 @@ test("a batch resolution that adds a line neither side has is reviewed before it
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     let resolved = "uno y ONE\ntwo\nthree\n";
     const workspace: WorkspaceDeps = {
@@ -986,7 +985,7 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
   try {
     const r = await repo(root);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     const carTree = await r.git.withFiles(`${r.main}^{tree}`, [{ path: "c.txt", mode: "100644", content: "car\n" }], join(root, `index-${Math.random()}`));
     const car = await r.git.commitMerge(carTree, [r.main], "car\n", who);
@@ -1023,7 +1022,7 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
         await awaitBuildTask(d, id);
         const read = await readLint(d, id);
         assert.ok(read.kind === "infra-failed");
-        throw read.source ? new SourceRefusedError("lint", read.reason, read.source) : new InfraError("lint", read.reason);
+        throw lintNotRun(input, id, read);
       },
     });
     const deps = { session, resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) };
@@ -1050,12 +1049,17 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
     const goneSince = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(notFound), onGitHub: async () => asks++ === 0 });
     assert.ok(goneSince.end === "outcome" && goneSince.outcome === "nothing-to-do" && goneSince.result.carBase?.why === "gone", JSON.stringify(goneSince));
 
-    // The PR's own change refused by the build (its symlink is in the patch, not the source), or a download cut short, is the
-    // layer's failure as before: the try is retried, and the base is not given up.
-    for (const summary of ["patch refused: patch touches a symlink or special file", sourceFailure(new TarError("source download failed: HTTP 502"))]) {
-      const own = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(summary), onGitHub: async () => true });
-      assert.equal(own.end, "infra", `${summary}: ${JSON.stringify(own)}`);
-    }
+    // The PR's own change the pods refuse (its symlink is in the patch, not the source) is the same on every try: a person is
+    // asked once (patch-unbuildable), and the car base is not given up.
+    const refused = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith("patch refused: patch touches a symlink or special file"), onGitHub: async () => true });
+    assert.ok(refused.end === "outcome" && refused.outcome === "failed" && refused.cannot?.rule === "patch-unbuildable", JSON.stringify(refused));
+    assert.ok(!JSON.stringify(refused).includes("carBase"), JSON.stringify(refused));
+    // The question records the car's base, not a default head (the car's base is not the default branch's head).
+    assert.equal(refused.cannot.defaultHead, undefined, JSON.stringify(refused));
+    assert.equal(refused.cannot.base, car, JSON.stringify(refused));
+    // A download cut short is the layer's failure as before: the try is retried, and the base is not given up.
+    const cut = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(sourceFailure(new TarError("source download failed: HTTP 502"))), onGitHub: async () => true });
+    assert.equal(cut.end, "infra", JSON.stringify(cut));
     // An earlier conflict task of the item found that base cannot be built: a new one onto it ends with that finding before the
     // session, though its gate would now pass.
     const found = { summary: "base unbuildable", carBase: { base: car, why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules" } };
@@ -1089,7 +1093,7 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
     // The car: the PR's head merged onto the default branch, the PR the car's last.
     const tip = await r.git.commitMerge(tipTree, [r.main, r.clean], "Merge pull request #7\n", who);
     await putRepos(db, { name: "demo" });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(r.clean);
     await leased(db, "ci-fix", r.clean);
     const workspace: WorkspaceDeps = {
       async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
@@ -1333,6 +1337,12 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
     assert.equal(r.next.task.trigger.batchResolve, true);
     assert.equal(r.next.task.trigger.base, base, "the resolution is made onto the car's base");
     assert.equal((await loadItemRow(db, pr))?.mergeQueued, null, "out of the queue while it is resolved");
+    // What the train tells of a version the PR has moved on from replaces nothing that holds for the head.
+    const older = { item: pr, head: "0".repeat(40) };
+    for (const event of [{ ...older, kind: "needs-resolution" as const, base: "9".repeat(40) }, { ...older, kind: "refused" as const, reason: "a person must resolve it", canClear: false }]) {
+      await reduceItem(db, { ...needs, at: at(3), event }, deps);
+      assert.equal((await loadItemRow(db, pr))?.mergeRefused?.conflict?.main, base, event.kind);
+    }
     // The train tells it again while the conflict task runs: still one conflict task.
     await reduceItem(db, { ...needs, at: at(4) }, deps);
     await recheckItem(db, pr, at(5), "recheck", { deps });

@@ -77,22 +77,31 @@ export function taskOfParams(params: string): number | null {
   try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
 }
 
+/** Merge jobs that run at once at most, one per repo: each runs one pass of its repo (src/data/merge/lanes.ts). */
+export const MERGE_JOBS_AT_ONCE = 24;
+
+/**
+ * Steps whose jobs run one per repo with a limit of their own on the repos at once, in place of the setting step_parallel. A job
+ * that names no repo is one more beside them.
+ */
+export const SHARED_STEPS: ReadonlyMap<string, number> = new Map([["merge", MERGE_JOBS_AT_ONCE]]);
+
 /**
  * What the claim of queued job `job` checks beside its row (claimJob): its step, repo, item, task and lane, the step's repo cap
  * (`cap`, the setting step_parallel: Infinity for none), the steps of its exclusive group, and its log file `logPath`.
  */
 export function claimRulesOf(job: { step: string; repo: string | null; params: string }, step: StepDef, steps: ReadonlyMap<string, StepDef>, cap: number, logPath: string): ClaimRules {
   const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
-  return { step: step.name, repo: job.repo, number: numberOfParams(job.params), task: taskOfParams(job.params), lane: laneOf(job.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath };
+  return { step: step.name, repo: job.repo, number: numberOfParams(job.params), task: taskOfParams(job.params), lane: laneOf(job.params), cap: cap === Infinity ? null : cap, mutexSteps, shared: SHARED_STEPS.get(step.name) ?? null, logPath };
 }
 
 export type StepContext = {
   db: Db;
   /**
    * `resumes`: times the job resumed after a runner stop or restart (src/runner/resuming.ts); 0 on its first run.
-   * `requestedAt`: when the job was queued, where the runner knows it.
+   * `requestedAt`: when the job was queued, where the runner knows it. `repo`: the job's repo (jobs.repo).
    */
-  job: { id: number; requestedBy: string; startedAt: string; resumes: number; requestedAt?: string };
+  job: { id: number; requestedBy: string; startedAt: string; resumes: number; requestedAt?: string; repo?: string | null };
   params: Params;
   /** One line shown on the dashboard while the job runs. */
   progress(text: string): Promise<void>;
@@ -294,7 +303,7 @@ export const STEPS: StepDef[] = [
     stage: runStage("prioritize"),
     requires: "operator",
     models: ["jev", "haiku"],
-    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 1000, help: "items sent to Jev in this job" }],
+    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 500, help: "items sent to Jev in this job" }],
     run: async (ctx) => {
       const { runPrioritize } = await import("../priority/index.ts");
       const r = await runPrioritize(ctx.db, { limit: Number(ctx.params.limit), onSent: ctx.handled, cancelled: ctx.cancelled, log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
@@ -311,7 +320,7 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     exclusive: "dupes",
     models: ["jev", "haiku"],
-    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 2000, help: "pairs to check in this job" }],
+    params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "pairs to check in this job" }],
     run: async (ctx) => {
       const { runDupes } = await import("../dupes/index.ts");
       const r = await runDupes(ctx.db, { limit: Number(ctx.params.limit), onHandled: ctx.handled, progress: ctx.progress, cancelled: ctx.cancelled, timeUp: ctx.timeUp, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
@@ -597,20 +606,61 @@ export const STEPS: StepDef[] = [
     },
   },
   {
+    name: "steer",
+    title: "Steer a review to a new head",
+    description: "For someone else's push to a pull request under review that kept the review going: works out what the new commits changed in the pull request's own diff, places it in the review's workspace and sends it to the review's running model calls, which check their findings against the new head and review the new commits too. A review it cannot steer gets its delta review after it, as before. Writes nothing to GitHub.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the pull request" },
+      { name: "task", label: "Task", kind: "int", min: 1, max: 1_000_000_000_000, required: true, help: "the review task's id" },
+      { name: "head", label: "Head", kind: "sha", required: true, help: "the head the push moved the pull request to" },
+      { name: LANE_PARAM_NAME, label: "Lane", kind: "enum", options: [APPROVED_LANE], default: APPROVED_LANE, help: "approved: one job per item, beside the repo's other items" },
+    ],
+    run: async (ctx) => {
+      const { steerKeptReviews } = await import("../task/review/steer.ts");
+      const item = { repo: String(ctx.params.repo), number: Number(ctx.params.number) };
+      await steerKeptReviews(ctx.db, item, [Number(ctx.params.task)], String(ctx.params.head));
+      ctx.acted(1);
+      return `review task ${ctx.params.task} steered to ${String(ctx.params.head).slice(0, 8)}, or left for its delta review`;
+    },
+  },
+  {
     name: "merge",
-    title: "Run merge passes and CI reads",
-    description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",
+    title: "Run a merge pass",
+    description: "Runs one merge pass of one repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. Without a repo it takes the one that has been due longest. As it ends it queues the merge jobs that are due.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [{ name: "repo", label: "Repo", kind: "repo", help: "the repo to pass; without one, the repo due longest" }],
+    run: async (ctx) => {
+      const { mergeStep } = await import("./core-steps.ts");
+      // The jobs the schedule queues name their repo in their row alone (queueMergeJobs); a person's names it as the param.
+      const repo = ctx.params.repo ?? ctx.job.repo;
+      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, ...(repo ? { repo: String(repo) } : {}), log: ctx.log, timeUp: ctx.timeUp });
+      // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} merge events`;
+    },
+  },
+  {
+    name: "ci-read",
+    title: "Read CI",
+    description: "Reads the checks and the mergeable state of the pull requests with a goal whose read is due, several repos per query. Writes nothing to GitHub. A job sends no further query at half its deadline and leaves the rest to the next one.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
     models: [],
     params: [],
     run: async (ctx) => {
-      const { mergeStep } = await import("./core-steps.ts");
-      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes, epoch: currentScope()?.lease?.epoch ?? null }, log: ctx.log, timeUp: ctx.timeUp });
-      // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
+      const { ciReadStep } = await import("./core-steps.ts");
+      const r = await ciReadStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
-      return r.note ?? `${r.did} CI reads and merge events`;
+      return r.note ?? `${r.did} pull requests read`;
     },
   },
   {

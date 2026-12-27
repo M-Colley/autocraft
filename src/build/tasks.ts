@@ -17,7 +17,7 @@ import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
-import { knownOwners, slugOf } from "../owners.ts";
+import { knownOwners, knownSlugs, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
 import { parseSourceOverLimit, SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
@@ -114,6 +114,10 @@ export function parsePlan(v: unknown): TaskStep[] {
     if (o.cpuFromRequest !== undefined) {
       if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
       if (o.cpuFromRequest) step.cpuFromRequest = true;
+    }
+    if (o.cpuBurst !== undefined) {
+      if (typeof o.cpuBurst !== "boolean") throw new BuildError(400, `${where}.cpuBurst must be a boolean`);
+      if (o.cpuBurst) step.cpuBurst = true;
     }
     if (o.parallel !== undefined) {
       if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
@@ -227,7 +231,7 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
  * worker reads the source from AutoCraft's clone with its key (src/build/clone-source.ts) instead of downloading `sourceUrl`,
  * which is still sent for a worker of an earlier release.
  */
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; slugs: Record<string, string>; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -336,7 +340,7 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
       id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }),
-      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
+      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, slugs: knownSlugs(), owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
@@ -367,7 +371,7 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
  * source stage unpacks it; otherwise the source stage downloads `sourceUrl`.
  */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; slugs: Record<string, string>; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
@@ -376,7 +380,7 @@ export async function podTask(db: Db, envId: string, id: number): Promise<PodTas
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
   const [limit, clone] = await Promise.all([sourceLimit(db, t.repo), cloneSourceRepos(db, [t.repo])]);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, slugs: knownSlugs(), owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),
@@ -457,7 +461,7 @@ export async function finishTask(db: Db, envId: string, id: number, body: unknow
   return await saveFinish(db, envId, id, { results, summary, sandbox, failed: o.failed === true }).catch(mapped);
 }
 
-const scopeOf = (hidden: string[], staff: boolean) => ({ hiddenRepos: hidden, staff });
+const scopeOf = (hidden: string[], staff: boolean, privateIn?: string[]) => ({ hiddenRepos: hidden, staff, ...(privateIn && { privateIn }) });
 
 /** Cancels a task at once. An active one stays listed in its worker's claim and heartbeat responses for two minutes, so the worker kills it. */
 export async function cancelTask(db: Db, id: unknown, by: string): Promise<BuildTask> {
@@ -506,8 +510,8 @@ export async function privateClockStart(db: Db, queuedAt: string): Promise<numbe
 export { privateStepExpr } from "../data/build/index.ts";
 
 /** Newest first, keyset-paged by id. `hidden` repos are left out, and the security fix's tasks unless `staff`. */
-export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true): Promise<TaskPage> {
-  return await loadTaskPage(db, f, scopeOf(hidden, staff)).catch(mapped);
+export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true, privateIn?: string[]): Promise<TaskPage> {
+  return await loadTaskPage(db, f, scopeOf(hidden, staff, privateIn)).catch(mapped);
 }
 
 export type { BuildSummary };

@@ -10,7 +10,7 @@ import { outsideJob } from "../runner/job-scope.ts";
 import * as access from "../data/access/index.ts";
 import * as control from "../data/control/index.ts";
 import type { Grant, Guarded, GuardedFiling } from "./guard.ts";
-import { knownOwner, ownerOf } from "../owners.ts";
+import { ghNameOf, knownOwner, ownerOf } from "../owners.ts";
 import { knownSlugs, rememberSlug } from "./slugs.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { AppNotInstalledError, installationToken, readAppSecrets, RepoNotInInstallationError } from "./install-token.ts";
@@ -73,11 +73,6 @@ export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || ki
 /** The identity a write of `kind` under grant `g` is made as. */
 export const identityFor = (g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Identity => (actsAsPerson(kind) ? g.as : "app");
 
-/** What an audit row records: `legacy` while writes use the box account, else the identity the write is made as. */
-export async function auditIdentity(db: Db, g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Promise<"legacy" | Identity> {
-  return await githubIdentity(db) === "box" ? "legacy" : identityFor(g, kind);
-}
-
 /** Whether the app can act on `owner/repo`: covered, not covered (with the reason), or not confirmable now (GitHub 5xx, rate limit, network). */
 export type Coverage = { kind: "covered" } | { kind: "uncovered"; why: string } | { kind: "unconfirmed"; why: string };
 
@@ -103,7 +98,7 @@ export async function trackedCoverage(db: Db, mint?: (owner: string, repo: strin
     // A repo without a known owner cannot be covered by any installation.
     const owner = knownOwner(n);
     if (owner === null) { uncovered.push(n); continue; }
-    const c = await appCoverage(owner, n, mint);
+    const c = await appCoverage(owner, ghNameOf(n), mint);
     if (c.kind === "uncovered") uncovered.push(n);
     else if (c.kind === "unconfirmed") unconfirmed.push(n);
   }
@@ -184,7 +179,7 @@ export async function commitIdentity(
   if (await githubIdentity(db) === "app") {
     const slug = (deps.slug ?? (() => readAppSecrets()?.slug ?? null))();
     if (slug) {
-      const id = await (deps.botId ?? ((s: string) => botUserId(s, () => installationToken(ownerOf(repo), repo))))(slug);
+      const id = await (deps.botId ?? ((s: string) => botUserId(s, () => installationToken(ownerOf(repo), ghNameOf(repo)))))(slug);
       const login = `${slug}[bot]`;
       return { name: login, login, email: `${id}+${login}@users.noreply.github.com` };
     }
@@ -223,8 +218,13 @@ export const plainLogin = (login: string): string => login.toLowerCase().replace
 
 /** Whether a login is ours on the repo (ownLogins), in any form GitHub or the mirror writes it. */
 export async function ownLoginTest(db: Db, repo: string): Promise<(login: string | null) => boolean> {
-  const own = new Set([...await ownLogins(db, repo)].map(plainLogin));
-  return (login) => login !== null && own.has(plainLogin(login));
+  return ownLoginOf(await ownLogins(db, repo));
+}
+
+/** ownLoginTest over the logins `own` (ownLogins). */
+export function ownLoginOf(own: ReadonlySet<string>): (login: string | null) => boolean {
+  const plain = new Set([...own].map(plainLogin));
+  return (login) => login !== null && plain.has(plainLogin(login));
 }
 
 /** Every login that is ours on any repo (for views that span repos). */

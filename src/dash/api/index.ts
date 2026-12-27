@@ -3,7 +3,7 @@
 // header and the per-session limits; these handlers check roles and GitHub
 // permissions themselves. Item and comment text is returned as data only.
 import * as items from "./items.ts";
-import { mayRunRepo } from "../repo-access.ts";
+import { holdsCredentials, mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
 import { loadRepos, loadSyncState } from "../../data/mirror/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
@@ -14,7 +14,7 @@ import { closedSince, doneByRepo, funnelByRepo, itemStateVersion, trackingStart,
 import { HttpError } from "../server/util.ts";
 import type { Req, Res, Route } from "../types.ts";
 import * as adm from "./admin.ts";
-import { githubUserId } from "../../github/users.ts";
+import { githubUser, githubUserId } from "../../github/users.ts";
 import * as discord from "./discord.ts";
 import * as agents from "./agents.ts";
 import * as build from "./build.ts";
@@ -56,6 +56,8 @@ export type ApiOptions = {
   vectors?: VectorIndex;
   // Looks up a login's numeric GitHub id when an access entry is added; default: GitHub's API. Tests fake it.
   githubUserId?: adm.GithubUserLookup;
+  /** The GitHub account of a login, for a repo's trusted users; default: GitHub's API. */
+  githubUser?: adm.GithubAccountLookup;
 };
 
 const ok = (fn: (db: Db, req: Req) => Promise<unknown>) => async (db: Db, req: Req): Promise<Res> => {
@@ -82,11 +84,14 @@ async function runRepos(db: Db, req: Req): Promise<string[]> {
 }
 
 async function me(db: Db, req: Req): Promise<User> {
+  const [runs, held] = [await runRepos(db, req), await holdsCredentials(db, req.user)];
   return {
     login: req.user.login,
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
-    runRepos: await runRepos(db, req),
+    runRepos: runs,
+    levels: Object.fromEntries((await allVisibleRepos(db, req)).map((r) => [r, runs.includes(r) ? "write" as const : "read" as const])),
+    credentials: { held, reason: held ? null : req.user.role === "viewer" ? "Viewers have no agent tokens or Task Runners." : "Agent tokens and Task Runners need write access to a tracked repo." },
   };
 }
 
@@ -194,15 +199,18 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     // Each selected item counts against the login's command-item budget, shared with the MCP command tools.
     { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
+    post("/api/v2/items/:repo/:n/reassign", v2Request.reassign),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
+    post("/api/mcp/tokens/replace", mcp.replace),
     // An author's item counts, for their page and the hover card on their name.
     get("/api/authors/:login", authors.stats),
     get("/api/me/settings", userSettings.settings),
     { method: "PUT", pattern: "/api/me/settings", handler: ok(userSettings.setSettings) },
     get("/api/runners", runners.list),
     get("/api/runners/pending", runners.pending),
+    post("/api/runners/add", runners.add),
     post("/api/runners/approve", runners.approve),
     post("/api/runners/deny", runners.deny),
     post("/api/runners/revoke", runners.revoke),
@@ -224,6 +232,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/contributors/rule", adm.saveRule),
     post("/api/contributors/:login/override", async (db, req) => adm.override(db, req, opts.githubUserId ?? githubUserId)),
     get("/api/repos/all", adm.allRepos),
+    get("/api/repos/settings", adm.repoSettings),
     post("/api/repos/track", async (db, req) => adm.track(db, req, true)),
     post("/api/repos/untrack", async (db, req) => adm.track(db, req, false)),
     get("/api/sandbox/workspace", adm.workspaceInfo),
@@ -257,13 +266,20 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
     post("/api/repos/merge-settings", adm.setMergeSettings),
     post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
+    { method: "POST", pattern: "/api/repos/merge-engine", operator: true, handler: ok(adm.setMergeEngineRoute) },
     post("/api/repos/merge-check", adm.setMergeCheckRoute),
+    get("/api/repos/:repo/trusted", async (db, req) => await adm.trustedUsers(db, req, req.params.repo!)),
+    post("/api/repos/:repo/trusted/add", async (db, req) => await adm.trustedAdd(db, req, req.params.repo!, opts.githubUser ?? githubUser)),
+    post("/api/repos/:repo/trusted/remove", async (db, req) => await adm.trustedRemove(db, req, req.params.repo!)),
     get("/api/repos/:repo/merge-report", async (db, req) => await adm.mergeReportRoute(db, req, req.params.repo!)),
     { method: "GET", pattern: "/api/access", operator: true, handler: ok(adm.accessOverview) },
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },
     { method: "POST", pattern: "/api/access/role", operator: true, handler: ok(adm.accessRole) },
     { method: "POST", pattern: "/api/access/limits", operator: true, handler: ok(adm.accessLimits) },
+    { method: "GET", pattern: "/api/access/levels", operator: true, handler: ok(adm.accessLevels) },
+    { method: "POST", pattern: "/api/access/lower", operator: true, handler: ok(adm.accessLower) },
+    { method: "POST", pattern: "/api/access/restore", operator: true, handler: ok(adm.accessRestore) },
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),
@@ -294,6 +310,10 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/:repo/guidance", prompts.saveGuidance),
     post("/api/repos/:repo/guidance/check", prompts.checkGuidance),
     post("/api/repos/:repo/guidance/rollback", prompts.rollbackGuidance),
+    get("/api/repos/:repo/review-instructions", prompts.reviewInstructions),
+    post("/api/repos/:repo/review-instructions", prompts.saveReviewInstructions),
+    post("/api/repos/:repo/review-instructions/check", prompts.checkReviewInstructions),
+    post("/api/repos/:repo/review-instructions/rollback", prompts.rollbackReviewInstructions),
     // A run's whole live transcript (up to LIVE_RUN_MAX) spends the expensive-GET budget; a read on from a cursor does not.
     heavy(get("/api/agents/:id/transcript", agents.runTranscript), (q) => !Number(q.get("after"))),
     // A transcript is read from the store and inflated (up to RAW_MAX): each read spends the expensive-GET budget.

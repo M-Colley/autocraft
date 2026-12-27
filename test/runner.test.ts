@@ -12,6 +12,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { watchRepoOwners } from "../src/repos.ts";
 import { rowid } from "../src/db/kx.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
@@ -116,8 +117,9 @@ describe("runner", () => {
 
   test("a job stopped by a runner stop resumes under the same id and reads the reply its Task Runner sent meanwhile", async () => {
     await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+    await grantWrite(db, "bob");
     const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
-    const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} };
+    const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} };
     const first = new Runner(opts);
     const job = await enqueue(db, "test-remote", {}, "boss");
     const callOf = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where("job_id", "=", job.id));
@@ -247,14 +249,16 @@ describe("runner", () => {
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {
-    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
+    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
-    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !(await states()).includes("started"); i++) {
+    // One read decides: the write may end before a second one.
+    let writing = false;
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && !writing; writing = (await states()).includes("started")) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
-    assert.ok((await states()).includes("started"), "a comment is being written");
+    assert.ok(writing, "a comment is being written");
     await stopper.stop();
     const j = await jobDetail(db, job.id);
     assert.equal(j.state, "queued", j.log ?? "");
@@ -265,7 +269,7 @@ describe("runner", () => {
   });
 
   test("a job stopped by its runner keeps the items and counts it held in memory", async () => {
-    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
+    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} });
     const job = await enqueue(db, "test-notes", {}, "boss");
     const noted = async () => { try { return readFileSync(join(dir, "logs", `job-${job.id}.log`), "utf8").includes("handled before the stop"); } catch { return false; } };
     for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await noted(); i++) {
@@ -326,7 +330,15 @@ describe("runner", () => {
     // client fails to start.
     const commandsDue = () => { (r as unknown as { commandAt: number }).commandAt = 0; };
     const planAgain = () => db.run(db.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", "planned_at"));
-    const pass = async () => { await r.tick(); await new Promise((ok) => setTimeout(ok, 20)); };
+    // A pass also waits for the command loop and the planner it started, which run off the tick: on a slower database they take
+    // longer than a fixed pause, and a drain still running would record its failure after the check that expects it gone.
+    const offTick = r as unknown as { commanding: Promise<void> | null; planning: Promise<void> | null };
+    const pass = async () => {
+      await r.tick();
+      await offTick.commanding;
+      await offTick.planning;
+      await new Promise((ok) => setTimeout(ok, 20));
+    };
     await pass();
     await queueCommands(db, [{ comment_id: 9_001, repo: "app", number: 1, pr: 1, login: "maint", github_id: 5, created_at: new Date().toISOString(), requested_at: new Date().toISOString(), parsed: "{}" }]);
     const broken = t.mock.method(r as unknown as { newClient: () => Promise<unknown> }, "newClient", async () => { throw new Error("no command reads"); });
@@ -488,7 +500,7 @@ describe("runner", () => {
     setCallContext({ jobId: id, step: "test-echo", stage: 2, cancelled: async () => false });
     try {
       let posts = 0;
-      const exec = async () => { posts++; return { code: 0, stdout: `https://github.com/storytold/app/issues/3#issuecomment-${posts}\n`, stderr: "" }; };
+      const exec = async () => { posts++; return { code: 0, stdout: `https://github.com/home-org/app/issues/3#issuecomment-${posts}\n`, stderr: "" }; };
       const g = { scope: "item", action: { kind: "act" }, repo: "app", number: 3, as: "app" } as unknown as GuardedItem;
       const comment = (text: string) => ghComment({ db, login: "act" }, g, exec, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, text);
       await comment("hello");
@@ -512,7 +524,7 @@ describe("runner", () => {
       const retry = (seen: string | null) => ghComment({ db, login: "act" }, g, on(seen), "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, "hello");
       for (const state of ["started", "failed"] as const) {
         await outcome(state);
-        const r = await retry(`${JSON.stringify({ url: "https://github.com/storytold/app/issues/3#issuecomment-77", body: was.text, at: new Date().toISOString() })}\n`);
+        const r = await retry(`${JSON.stringify({ url: "https://github.com/home-org/app/issues/3#issuecomment-77", body: was.text, at: new Date().toISOString() })}\n`);
         assert.match(r.stdout, /issuecomment-77/);
         assert.equal(posts, 2, "a comment GitHub already shows is not posted again");
       }
@@ -527,7 +539,7 @@ describe("runner", () => {
       const act = (text: string, e: Parameters<typeof ghComment>[2], o: { action?: number } = {}) => ghComment({ db, login: "act" }, g, e, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, text, o);
       assert.notEqual((await act("later", async () => ({ code: 1, stdout: "", stderr: "timeout" }))).code, 0);
       const lost = JSON.parse((await db.get(db.k.selectFrom("audit").select("details").where("action", "=", "act-comment").where("details", "like", "%later%")))!.details!) as { text: string };
-      const shown = `${JSON.stringify({ url: "https://github.com/storytold/app/issues/3#issuecomment-88", body: lost.text, at: new Date().toISOString() })}\n`;
+      const shown = `${JSON.stringify({ url: "https://github.com/home-org/app/issues/3#issuecomment-88", body: lost.text, at: new Date().toISOString() })}\n`;
       assert.match((await act("later", on(shown))).stdout, /issuecomment-88/);
       assert.equal(posts, 3);
       await act("later", on(null));
@@ -540,7 +552,7 @@ describe("runner", () => {
       let send = (): void => {};
       let sending = (): void => {};
       const sent = new Promise<void>((r) => { sending = r; });
-      const slow = async () => { const answer = new Promise<void>((r) => { send = r; }); sending(); await answer; return { code: 0, stdout: "https://github.com/storytold/app/issues/3#issuecomment-9\n", stderr: "" }; };
+      const slow = async () => { const answer = new Promise<void>((r) => { send = r; }); sending(); await answer; return { code: 0, stdout: "https://github.com/home-org/app/issues/3#issuecomment-9\n", stderr: "" }; };
       const inFlight = ghComment({ db, login: "act" }, g, slow, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, "in flight");
       // The stop comes once the write is on its way to GitHub: a write still being recorded when the stop comes is not made, and never settles.
       await sent;

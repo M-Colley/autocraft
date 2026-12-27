@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { addWorkspaceCalls, loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, writeToolCall } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
-import { loadRunAllowedTools } from "../data/runners/index.ts";
+import { loadRunAllowedTools, loadRunHasSubagents } from "../data/runners/index.ts";
 import type { ExecOptions, KubeApi } from "./kube-api.ts";
 import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
@@ -40,12 +40,21 @@ export const WORKSPACE_TOOLS: readonly unknown[] = TOOL_DEFINITIONS;
 /**
  * Per-session limits, counted from the workspace's call rows so a job restart keeps them. Calls, shell time, images, exec slots
  * and running background commands are each model run's own (the rows' run_id): a run that goes on in a stopped run's
- * workspace starts with its whole budget, and a review's specialist passes, which share one workspace, each have theirs.
+ * workspace starts with its whole budget, and a review variant's specialist passes, which share one workspace, each have theirs.
+ * A run whose call starts subagents (a full review's session and its reviewers) has SUBAGENT_SCALE times the calls and exec slots.
  */
 export const SESSION_LIMITS = { calls: 2000, shellMs: 3 * 3600_000, execs: 4, background: 4 } as const;
 /**
- * What all the runs in one workspace hold at once: exec slots and running background commands. A review's passes (up to
- * PASSES_MAX of a large change, most of them reading files) share them; builds wait on cargo's lock in the pod anyway.
+ * The calls and exec slots of a run whose call starts subagents, as a multiple of SESSION_LIMITS: the session and up to about 12
+ * reviewers (src/task/review/reviewers.ts SESSION_REVIEWERS_MAX) share one run, where the passes they replace each had a run of
+ * their own. Four times gives each of the thirteen about 600 calls, well past what a pass used, and the run 16 exec slots, the
+ * workspace's own (WORKSPACE_LIMITS), so its reviewers' short reads do not wait on each other. The dashboard's per-call rate
+ * limit on tool calls grows by the same factor (src/dash/server).
+ */
+export const SUBAGENT_SCALE = 4;
+/**
+ * What all the runs in one workspace hold at once: exec slots and running background commands. A review's reviewers or passes,
+ * most of them reading files, share them; builds wait on cargo's lock in the pod anyway.
  */
 export const WORKSPACE_LIMITS = { execs: 16, background: 16 } as const;
 
@@ -117,8 +126,11 @@ type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer
  * agent build share (agent-build-slots.ts), which goes back when the job sees the command end. `later`: its row holds a Later.
  */
 type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number; heavy?: boolean; build?: boolean; slot?: boolean; later?: boolean };
-/** One model run's budget: its call rows that count, its finished foreground shell time, its images. */
-type Budget = { counted: Set<number>; fgMs: number; images: number };
+/**
+ * One model run's budget: its call rows that count, its finished foreground shell time, its images, and the multiple of the
+ * session limits on calls and exec slots it has (SUBAGENT_SCALE for a run that starts subagents), once read.
+ */
+type Budget = { counted: Set<number>; fgMs: number; images: number; scale?: number };
 
 class Refused extends Error {}
 /** A call that was not run because a wait before its exec passed the call's wait limit (WAIT_LIMIT); the message says which. */
@@ -256,8 +268,12 @@ export class WorkspaceSession {
    * `sibling`: the row is a read-only sibling call's (a review's specialist pass), which does not wait for the seed's fetch.
    * `claimed`: the row was just claimed for this call (its run, its start, the workspace's state then), so it is not read again.
    * `wake`: the channel the settle wakes the row's waiter on.
+   * `ownLimits`: the waits for the workspace to be ready and for the seed's fetch end at their own limits (READY_LIMIT_MS, the
+   * fetch's deadline), not at the call's; the call's wait limit (WAIT_LIMIT, `waitUntil` unused) starts after them, for the waits
+   * that are left. For a call no model waits on, such as an agent workspace's patch setup.
+   * `rowArgs`: the arguments stored on the row (JSON text) in the write that settles it, in place of what the claim left.
    */
-  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string } = {}): Promise<WorkspaceToolResult> {
+  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string; ownLimits?: boolean; rowArgs?: string } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
@@ -272,25 +288,32 @@ export class WorkspaceSession {
       return stored;
     }
     this.runs.set(row, prior?.run_id ?? null);
-    const { counted } = this.budget(row);
+    const budget = this.budget(row);
+    const { counted } = budget;
+    const calls = SESSION_LIMITS.calls * (budget.scale ?? await this.scaleOf(prior?.run_id ?? null, budget));
     let out: Out;
     let state: "done" | "failed" = "done";
-    if (!counted.has(row) && counted.size >= SESSION_LIMITS.calls) {
-      out = { text: `refused: the session's ${SESSION_LIMITS.calls} workspace tool calls are used up; submit your work`, isError: true };
+    if (!counted.has(row) && counted.size >= calls) {
+      out = { text: `refused: the session's ${calls} workspace tool calls are used up; submit your work`, isError: true };
     } else {
       counted.add(row);
-      // The waits before the exec end at the call's wait limit; the exec itself has its own limits.
+      // The waits before the exec end at the call's wait limit; the exec itself has its own limits. With `ownLimits`, the
+      // ready and fetch waits end at their own limits and the call's wait limit starts after them.
       const waits = new AbortController();
-      const timer = setTimeout(() => waits.abort(), Math.max(0, (o.waitUntil ?? Date.now() + WAIT_LIMIT.ms) - Date.now()));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = (until: number): void => { timer = setTimeout(() => waits.abort(), Math.max(0, until - Date.now())); };
+      if (!o.ownLimits) arm(o.waitUntil ?? Date.now() + WAIT_LIMIT.ms);
+      const signal = o.ownLimits ? undefined : waits.signal;
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
         // The shared wait goes on for the calls after this one. A workspace the claim found ready needs none.
         if (o.claimed?.workspaceState === "ready") this.readyState = "ready";
-        else await unlessAborted(this.whenReady(), waits.signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
+        else await unlessAborted(this.whenReady(), signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
         // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call; a sibling's is told
         // at once that the fetch still runs, so a review's passes never sit on it.
-        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true, signal: waits.signal }) : null;
+        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true, ...(signal && { signal }) }) : null;
+        if (o.ownLimits) arm(Date.now() + WAIT_LIMIT.ms);
         // The wait ran out: settled like the other waits (a failed row, the wait named, the wait time said).
         if (held === STILL_FETCHING) throw new NotRun("the workspace's dependencies are still being fetched");
         out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row, waits.signal);
@@ -317,8 +340,9 @@ export class WorkspaceSession {
     // Only a row still open: one the relay already answered (its deadline passed) keeps what the session was told.
     this.claimed.delete(row);
     await writeToolCall(this.db, this.workspaceId, row, ["queued", "running"],
-      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at },
-      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }) });
+      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at, ...(o.rowArgs !== undefined && { args: o.rowArgs }) },
+      // A result with a Later keeps its command as sent (exact): a restart makes the build pod of that command again.
+      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }), ...(later && { exact: ["result"] as const }) });
     this.startedAt.delete(row);
     return result;
   }
@@ -347,6 +371,19 @@ export class WorkspaceSession {
   /** The budget of the run of call row `row`. */
   private budget(row: number): Budget {
     return this.budgetOf(this.runs.get(row) ?? null);
+  }
+
+  /**
+   * The multiple of the session limits run `run` has: SUBAGENT_SCALE when its call starts subagents, else 1, kept on its budget `b`.
+   * A read that fails counts as 1 for this call only, and the next call reads again.
+   */
+  private async scaleOf(run: number | null, b: Budget): Promise<number> {
+    if (run === null) return (b.scale = 1);
+    try {
+      return (b.scale = (await loadRunHasSubagents(this.db, run)) ? SUBAGENT_SCALE : 1);
+    } catch {
+      return 1;
+    }
   }
 
   private budgetOf(run: number | null): Budget {
@@ -445,7 +482,7 @@ export class WorkspaceSession {
   private async slot<T>(row: number, f: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const run = this.runs.get(row) ?? null;
     let g = this.runGates.get(run);
-    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs, "the session's exec slots"));
+    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs * (this.budgetOf(run).scale ?? 1), "the session's exec slots"));
     return await g.run(async () => await this.gate.run(f, signal), signal);
   }
 
@@ -909,7 +946,7 @@ export class WorkspaceSession {
       // The row keeps the reason, so an unmarked call (a failed exec) still reads as not run, here and after a restart.
       await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
       if (row) {
-        await markCalls(this.db, [{ id, set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
+        await markCalls(this.db, [{ id, exact: ["result"], set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
           .catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the not-run reason was not stored: ${(e as Error)?.message ?? e}`));
       }
       this.notRun(id, n, c, changed);

@@ -19,9 +19,10 @@ type QuotaKey = keyof Res;
 
 /**
  * A node as capacity sees it. `tainted`: it carries a NoSchedule or NoExecute taint, which our pods (no tolerations) do not
- * get past; such a node, like one not ready or cordoned, is not eligible for them.
+ * get past; such a node, like one not ready or cordoned, is not eligible for them. Nor is one `unreachable`: the API server cannot
+ * reach its kubelet (src/build/lost-nodes.ts).
  */
-export type CapNode = { name: string; ready: boolean; unschedulable: boolean; tainted?: boolean; arch: string | undefined; labels: Record<string, string>; allocatable: Res };
+export type CapNode = { name: string; ready: boolean; unschedulable: boolean; tainted?: boolean; unreachable?: boolean; arch: string | undefined; labels: Record<string, string>; allocatable: Res };
 export type CapPod = {
   name: string;
   /** null while the scheduler has not placed it. */
@@ -93,6 +94,18 @@ const resOf = (r: Record<string, string> | undefined): Res => ({ cpu: cpuOf(r?.c
 
 /** The first taint of a node that keeps a pod without tolerations off it (NoSchedule or NoExecute), or undefined. */
 const refusingTaint = (n: KNode) => n.spec?.taints?.find((t) => t.effect === "NoSchedule" || t.effect === "NoExecute");
+
+/** Whether our pods can go on a node of arch label `archLabel` now: Ready, uncordoned and without a taint they do not tolerate. */
+export const takesPods = (n: CapNode, archLabel: string): boolean => n.ready && !n.unschedulable && !n.tainted && n.arch === archLabel;
+
+/**
+ * The nodes our pods can go on and reach: takesPods and not `unreachable`, unless every node that takesPods is unreachable
+ * (then the API server's view is failing, and leaving them all out would help nothing).
+ */
+export function eligibleNodes(nodes: readonly CapNode[], archLabel: string): CapNode[] {
+  const open = nodes.filter((n) => takesPods(n, archLabel));
+  return open.every((n) => n.unreachable) ? open : open.filter((n) => !n.unreachable);
+}
 
 export function toCapNode(n: KNode): CapNode {
   const ready = n.status?.conditions?.find((c) => c.type === "Ready")?.status === "True";
@@ -256,9 +269,7 @@ export function computeCapacity(input: CapacityInput): Capacity {
   }
   for (const [node, r] of input.reservations) add(node, r);
 
-  const nodes: NodeFree[] = input.nodes
-    // Only nodes that take our pods now: Ready, uncordoned and without a taint they do not tolerate.
-    .filter((n) => n.ready && !n.unschedulable && !n.tainted && n.arch === settings.archLabel)
+  const nodes: NodeFree[] = eligibleNodes(input.nodes, settings.archLabel)
     .map((n) => {
       const u = used.get(n.name) ?? { cpu: 0, mem: 0 };
       return {
@@ -360,10 +371,12 @@ export function feedbackCapacity(quota: Res | null, lastCreated: KPod | null): F
 
 /** A warm node keeps its place ahead of the others while it holds at most this many more build runs than the least busy node. */
 export const WARM_RUNS_SLACK = 1;
+/** It keeps it with more runs too while less than this share of its CPU is in use: a cold start costs more than a shared node. */
+export const WARM_CPU_SHARE = 0.6;
 
 /**
  * The order a new run's node is tried in (Capacity.take's `prefer`): the warm nodes first, unless one holds more than
- * WARM_RUNS_SLACK build runs above the least busy node, then the rest; within each, fewer build runs first (`runs`, every
+ * WARM_RUNS_SLACK build runs above the least busy node and WARM_CPU_SHARE of its CPU is in use, then the rest; within each, fewer build runs first (`runs`, every
  * environment's runs placed there), then less CPU in use where the metrics API reports it for both (`cpuUse`, millicores),
  * then the most free room. `avoid` is left out.
  */
@@ -375,6 +388,7 @@ export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], 
     const ua = cpuUse?.get(a.name), ub = cpuUse?.get(b.name);
     return count(a.name) - count(b.name) || (ua !== undefined && ub !== undefined ? ua - ub : 0) || b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name);
   };
-  const first = eligible.filter((n) => warm.includes(n.name) && count(n.name) <= least + WARM_RUNS_SLACK).sort(order);
+  const idle = (n: NodeFree) => (cpuUse?.get(n.name) ?? Infinity) < n.total.cpu * WARM_CPU_SHARE;
+  const first = eligible.filter((n) => warm.includes(n.name) && (count(n.name) <= least + WARM_RUNS_SLACK || idle(n))).sort(order);
   return [...first, ...eligible.filter((n) => !first.includes(n)).sort(order)].map((n) => n.name);
 }

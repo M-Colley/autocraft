@@ -37,7 +37,7 @@ import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { holderGone, holderId, mayTakeOver } from "./holder.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
-import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls } from "../data/build/index.ts";
+import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadSeedFetch, markCalls, type SeedFetchCall } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
@@ -378,7 +378,7 @@ export type FetchNeed = "fetch" | "unchanged" | "no-mirror";
  */
 export async function seedFetchNeed(db: Db, w: Pick<WorkspaceRow, "repo" | "toolchain" | "env_id" | "warm_commit" | "warm">, at: string, o: { lockChanged?: boolean } = {}): Promise<FetchNeed> {
   if (isNodeToolchain(w.toolchain)) return "fetch";
-  if (!o.lockChanged && !await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
+  if (!o.lockChanged && !await cargoLocksDiffer(db, w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
   const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
   return s.crateMirror ? "fetch" : "no-mirror";
 }
@@ -593,7 +593,7 @@ const SEED_FETCH_LIMIT_MS = DEPENDENCIES_CALL_MS + CALL_GRACE_MS;
  * Waits for the workspace's seed fetch, for a tool call that needs the dependencies (NEEDS_DEPENDENCIES). Returns what the call
  * returns in place of running when the fetch failed: to every call that waited for it, and to the first call after it ended. Null:
  * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed; one this process
- * runs is waited for until the same deadline, past which the calls that waited are told and later calls run as the workspace is.
+ * runs is waited for until the same deadline. Past it the calls that waited for either are told and later calls run as the workspace is.
  * `noWait` (a read-only sibling call, src/build/workspace-relay.ts WorkspaceServer): while the fetch runs, the call is not run and
  * is told so at once, with how long the fetch has run, instead of waiting for it. When `signal` fires first (the call's own wait
  * limit), returns STILL_FETCHING; the fetch goes on.
@@ -629,7 +629,12 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   let waited = false;
   for (;;) {
     const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
-    if (!row || (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString())) break;
+    if (!row) break;
+    if (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString()) {
+      // The row still runs past its deadline: a call that waited for it is told, as one waiting for this process's fetch is.
+      if (waited) return overdueResult(now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
+      break;
+    }
     if (o.noWait) return stillFetching(row.deadline_at === null ? 0 : now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
     if (o.signal?.aborted) return STILL_FETCHING;
     waited = true;
@@ -782,8 +787,10 @@ export async function seedFetchIdle(db: Db, workspaceId: number, o: { pollMs?: n
 export type SeedFetchRow = { id: number; state: string; output: string; noMirror: boolean; dropped: boolean };
 
 /** The workspace's latest seed fetch row, running or ended, or null when none was recorded. */
-export async function latestSeedFetch(db: Db, workspaceId: number): Promise<SeedFetchRow | null> {
-  const row = (await loadToolCalls(db, workspaceId, { tool: "seed" })).filter((r) => seedFetchDir(r.args) !== null).at(-1);
+export const latestSeedFetch = async (db: Db, workspaceId: number): Promise<SeedFetchRow | null> => seedFetchOf(await loadSeedFetch(db, workspaceId));
+
+/** A stored seed fetch row as latestSeedFetch gives it. Pure. */
+export function seedFetchOf(row: SeedFetchCall | null): SeedFetchRow | null {
   if (!row) return null;
   let output = "";
   try {

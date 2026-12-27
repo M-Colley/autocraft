@@ -7,7 +7,8 @@ import { trackedNames } from "../repos.ts";
 import { optionalChecks, optionalChecksFrom } from "../optional-checks.ts";
 import { autocraftTexts } from "./fix-status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
-import { knownOwner, ownerOf } from "../owners.ts";
+import { ghNameOf, knownOwner, ownerOf, shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 import type { HiddenRepos } from "../hidden-sql.ts";
 import { loadDecidingHeads, loadRepos, loadRunningMainHeads, loadSyncState, recheckFrom, saveMainCiPoll, type MainHead, type MainHeadSummary } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
@@ -86,7 +87,7 @@ const COMMIT = `oid committedDate messageHeadline
 
 export function mainCiQuery(repos: string[]): string {
   const parts = repos.map((r, i) => `
-    r${i}: repository(owner: $o${i}, name: ${JSON.stringify(r)}) {
+    r${i}: repository(owner: $o${i}, name: ${JSON.stringify(ghNameOf(r))}) {
       defaultBranchRef { name target { ... on Commit {
         ${COMMIT}
       } } }
@@ -139,10 +140,13 @@ function cancelledOf(t: CommitNode): string[] {
 const RECHECK_WITHIN_MS = 24 * 3600_000;
 /** Older heads read again per repo and poll, the newest first. */
 const RECHECK_PER_REPO = 3;
-/** A head whose read again changed nothing is left alone this long (doubled with each such read, up to the cap), so it keeps no place of the newest few. */
+/**
+ * A head whose checks have not all ended after a read again is left alone this long (doubled with each such read, up to the cap),
+ * so it keeps no place of the newest few.
+ */
 const RECHECK_BACKOFF_MS = 4 * 60_000;
 const RECHECK_BACKOFF_MAX_MS = 60 * 60_000;
-/** Heads read again without result, by `repo@sha`, in this process: when they are asked again, and how many reads found nothing. A restart forgets them. */
+/** Heads read again whose checks had not all ended, by `repo@sha`, in this process: when they are asked again, and how many reads found them so. A restart forgets them. */
 const fruitless = new Map<string, { until: number; reads: number; at: number }>();
 
 /** What a poll reads of the database first, in one wave: the repos, the settings that classify a head, and the heads it may read again. */
@@ -195,7 +199,7 @@ async function readAgain(client: Querier, heads: readonly { repo: string; head_s
     const part = heads.slice(i, i + REPOS_PER_QUERY);
     let answers: Awaited<ReturnType<typeof perAlias>>;
     try {
-      answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), h.repo, h.head_sha)));
+      answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), ghNameOf(h.repo), h.head_sha)));
     } catch (e) {
       log(`main-ci: re-read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
       for (const h of part) unasked.add(`${h.repo}@${h.head_sha}`);
@@ -223,10 +227,11 @@ const unreadRed = new Map<string, { repo: string; sha: string; since: number }>(
 
 /**
  * Reads the default-branch heads of the synced repos (or of `only`) and stores them. Stored heads of those repos that are not the
- * tip and whose checks still ran when last read are read again, and stored with what they ended as: the run of a head the branch
- * moved past ends superseded only after the poll reads the newer tip. A commit GitHub no longer has, or that cannot be read, keeps
- * its row, and is asked again later and later (it counts as no result, like a head still running). The failing tests of a head
- * read again that is stored red are read as for a tip that settles red (recordMainFailures) while the item core is on.
+ * tip and whose checks had not all ended when last read are read again, and stored with what they ended as: the run of a head the
+ * branch moved past ends superseded only after the poll reads the newer tip, and a red head's other checks may still fail. A
+ * commit GitHub no longer has, or that cannot be read, keeps its row, and is asked again later and later (it counts as no result,
+ * like a head whose checks have still not all ended). The failing tests of a head read again that is stored red are read as for a
+ * tip that settles red (recordMainFailures) while the item core is on.
  *
  * The database work is a fixed number of round trips, however many repos and heads: one read of the repos, settings and heads
  * that may be read again, one write of every head read and the poll's time, then the item core's events (emitMainCi).
@@ -253,7 +258,7 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
       break;
     }
   }
-  // Older heads whose checks still ran: read again on their own, never as the tip (no mirror sources, no warm build).
+  // Older heads whose checks had not all ended: read again on their own, never as the tip (no mirror sources, no warm build).
   const due = recheckFrom(inputs.running, tips.map((h) => ({ repo: h.repo, sha: h.sha })), RECHECK_PER_REPO, skip);
   const rereadAt = new Date().toISOString();
   const { read: reread, unasked } = await readAgain(client, due, log);
@@ -263,17 +268,19 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
     ...(only || failed ? {} : { polledAt: new Date().toISOString() }),
   }) as Map<string, MainCiState>;
   const red: { repo: string; sha: string }[] = [];
+  const pending = new Set(reread.filter((h) => h.checks.some((c) => c.state === "pending")).map((h) => `${h.repo}@${h.sha}`));
   for (const h of due) {
     const key = `${h.repo}@${h.head_sha}`;
     // A head of a query that failed as a whole was not asked: no backoff, the next poll asks again.
     if (unasked.has(key)) continue;
     const state = states.get(key);
-    if (state === undefined || state === "running") {
+    // A red head's failures are read each time: the late ones only show once their checks end.
+    if (state === "red") red.push({ repo: h.repo, sha: h.head_sha });
+    if (state === undefined || state === "running" || (state === "red" && pending.has(key))) {
       const reads = (fruitless.get(key)?.reads ?? 0) + 1;
       fruitless.set(key, { reads, at: nowMs, until: nowMs + Math.min(RECHECK_BACKOFF_MS * 2 ** (reads - 1), RECHECK_BACKOFF_MAX_MS) });
     } else {
       fruitless.delete(key);
-      if (state === "red") red.push({ repo: h.repo, sha: h.head_sha });
     }
   }
   // A moved head may name new git dependencies the crate mirror has to serve; a failed read is retried on the next poll.
@@ -376,13 +383,15 @@ async function show(args: string[]): Promise<void> {
     if (args[i] === "--repo") only = args[++i];
     else throw new Error(`unknown argument ${args[i]}\nusage: main-ci [--repo R]`);
   }
-  const rows = (await mainCiRepos(await openDb())).filter((r) => !only || r.repo === only);
+  const db = await openDb();
+  const key = only === undefined ? undefined : repoArg(only);
+  const rows = (await mainCiRepos(db)).filter((r) => !key || r.repo === key);
   console.log(`${"repo".padEnd(28)} ${"state".padEnd(14)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
   for (const r of rows) {
-    console.log(`${r.repo.padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(14)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
+    console.log(`${shownRepo(r.repo).padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(14)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
   }
 }
 
 export const commands = {
-  "main-ci": { summary: "CI state of each synced repo's default branch: [--repo R]", run: show },
+  "main-ci": { summary: "CI state of each synced repo's default branch: [--repo [OWNER/]R]", run: show },
 };
